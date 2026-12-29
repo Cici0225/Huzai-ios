@@ -1,0 +1,20 @@
+version: 1
+bundleID: come.huzai.app
+infoPath: xtool-info.plist
+resources:
+  - xtool-prebuilt/AppIcon1024x1024.png
+  - xtool-prebuilt/AppIcon20x20.png
+  - xtool-prebuilt/AppIcon20x20@2x.png
+  - xtool-prebuilt/AppIcon20x20@3x.png
+  - xtool-prebuilt/AppIcon29x29.png
+  - xtool-prebuilt/AppIcon29x29@2x.png
+  - xtool-prebuilt/AppIcon29x29@3x.png
+  - xtool-prebuilt/AppIcon40x40.png
+  - xtool-prebuilt/AppIcon40x40@2x.png
+  - xtool-prebuilt/AppIcon40x40@3x.png
+  - xtool-prebuilt/AppIcon60x60@2x.png
+  - xtool-prebuilt/AppIcon60x60@3x.png
+  - xtool-prebuilt/AppIcon76x76.png
+  - xtool-prebuilt/AppIcon76x76@2x.png
+  - xtool-prebuilt/AppIcon83.5x83.5@2x.png
+  - LICENSE
