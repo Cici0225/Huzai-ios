@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AVFoundation
 
 // P4 挂账收口（对照安卓 ZonePage/HupuParser.parseCategories、ThreadDetailFloor/
 // HupuApi.fetchFloorReplies、MatchDetailPage/PlayerDetailPage/HupuMatchApi+Parser、
@@ -126,14 +127,15 @@ struct FullZonesPage: View {
     @State var favs: [TopicInfo] = ZoneStore.favorites
     @State var loading = false; @State var query = ""; @State var sel = 0  // 0收藏 1全部 2+大类
     var total: Int { cats.reduce(0) { $0 + $1.topics.count } }
-    var titles: [String] { ["收藏", "全部"] + cats.map(\.name) }
+    var ordered: [ZoneCategory] { Prefs7.orderedCats(cats) }
+    var titles: [String] { ["收藏", "全部"] + ordered.map(\.name) }
     var shown: [TopicInfo] {
         if !query.isEmpty {
             return cats.flatMap(\.topics).filter { $0.name.localizedCaseInsensitiveContains(query) }
         }
         if sel == 0 { return favs }
-        if sel == 1 { return cats.flatMap(\.topics) }
-        return cats[safe: sel - 2]?.topics ?? []
+        if sel == 1 { return ordered.flatMap(\.topics) }
+        return ordered[safe: sel - 2]?.topics ?? []
     }
     var body: some View {
         VStack(spacing: 0) {
@@ -142,22 +144,35 @@ struct FullZonesPage: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal)
                 ChipRow(titles: titles, selection: $sel)
             }
-            ScrollView {
-                if shown.isEmpty && !loading {
-                    ContentUnavailableView(query.isEmpty && sel == 0 ? "暂无收藏专区" : "暂无专区",
-                        systemImage: "square.grid.2x2",
-                        description: Text(sel == 0 && query.isEmpty ? "点专区右上角星标收藏" : "下拉刷新重试"))
-                        .padding(.top, 60)
+            // 原生分页跟手（同首页）
+            TabView(selection: $sel) {
+                ForEach(titles.indices, id: \.self) { i in
+                    ScrollView {
+                        let items = query.isEmpty
+                            ? (i == 0 ? favs : i == 1 ? ordered.flatMap(\.topics)
+                               : ordered[safe: i - 2]?.topics ?? [])
+                            : shown
+                        if items.isEmpty && !loading {
+                            ContentUnavailableView(query.isEmpty && i == 0 ? "暂无收藏专区" : "暂无专区",
+                                systemImage: "square.grid.2x2",
+                                description: Text(i == 0 && query.isEmpty ? "点专区右上角星标收藏" : "下拉刷新重试"))
+                                .padding(.top, 60)
+                        }
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())],
+                                  spacing: 12) {
+                            ForEach(items) { t in topicCell(t) }
+                        }.padding()
+                    }
+                    .refreshable { await load(force: true) }
+                    .tag(i)
                 }
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())],
-                          spacing: 12) {
-                    ForEach(shown) { t in topicCell(t) }
-                }.padding()
-            }
-            .refreshable { await load(force: true) }
+            }.tabViewStyle(.page(indexDisplayMode: .never))
             .overlay { if loading && cats.isEmpty { ProgressView() } }
         }
         .navigationTitle("专区")
+        .toolbar { ToolbarItem(placement: .topBarTrailing) {
+            Button { Task { await load(force: true) } } label: {
+                Image(systemName: "arrow.clockwise") } } }
         .searchable(text: $query, prompt: "搜索专区（共 \(total) 个）")
         .task { if favs.isEmpty && sel == 0 { sel = 1 }; await load(force: cats.isEmpty) }
     }
@@ -239,13 +254,10 @@ struct FloorPage: View {
             if !msg.isEmpty { Text(msg).font(.caption).foregroundStyle(.secondary) }
         }
         .navigationTitle("楼中楼").navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
         .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 6) { EmojiBar(text: $comment)
-                HStack { TextField(store.loggedIn ? "回复该楼层…" : "登录后回复", text: $comment)
-                            .textFieldStyle(.roundedBorder)
-                    Button("发送") { Task { await send() } }
-                        .disabled(!store.loggedIn || comment.isEmpty) } }
-            .padding(8).huzaiGlass(interactive: false).padding(.horizontal, 8).padding(.bottom, 4)
+            CommentBar(text: $comment, placeholder: store.loggedIn ? "回复该楼层…" : "登录后回复",
+                       enabled: store.loggedIn) { Task { await send() } }
         }
         .task { await load() }
     }
@@ -336,12 +348,22 @@ struct MatchDay: Identifiable { var id: String; var label: String; var matches: 
 struct ScorePlayer: Identifiable {
     var id: String; var bizType: String; var name: String; var image: String
     var scoreAvg: String; var count: Int64; var hot: String; var intro: String; var hero: String
+    var teamId: String = ""  // infoJson.teamId[0]，本地分组（全部/队名/趣评）用；空=中立角色
 }
 struct ScoreRound: Identifiable { var id: String; var name: String; var players: [ScorePlayer] }
 struct ScoreComment: Identifiable {
     var id: String; var user: String; var head: String; var userId: String; var content: String
     var score: Int; var lights: Int64; var date: String; var subCount: Int; var images: [String]
     var subs: [ScoreComment]; var subjectId: String = ""
+    var hasLight: Bool = false       // 服务端点亮状态（登录态；匿名恒 false）
+    var ipLocation: String = ""      // IP 属地
+    var audioUrl: String = ""        // 评论语音（commentAncillaryContents AUDIO）
+    var audioDuration: Int = 0       // 语音时长（秒）
+    var parentId: String = ""
+}
+/// 服务端分组（getSubGroups）：groupId/groupName/logo/rootNodeId/childCount
+struct ScoreGroup: Identifiable {
+    var id: Int64; var name: String; var logo: String; var rootNodeId: Int64; var childCount: Int
 }
 
 enum MatchParser {
@@ -395,7 +417,10 @@ enum MatchParser {
                 return .init(id: mid, statusDesc: st, intro: J.str(m, "title"), name: J.str(m, "title"),
                     timeText: fmtTime(J.long(m, "begin_time")), scoreCount: J.str(m, "pv"),
                     home: tm("home", "home_score"), away: tm("away", "away_score"),
-                    bizType: started ? "football_match" : "", bizNo: "")
+                    // 未开赛也挂 football_match：可点进赛前详情，后台换钥匙
+                    // （实测未开赛 queryMatchDetailScoreUrl 返回空 result，
+                    // 详情页据此显示赛前态而非失败，开赛后下拉刷新即可进评分）
+                    bizType: "football_match", bizNo: "")
             }
             guard !ms.isEmpty else { return nil }
             return .init(id: J.str(d, "day") + (ms.first?.id ?? ""),
@@ -415,7 +440,9 @@ enum MatchParser {
             count: J.long(n, "scorePersonCount"),
             hot: J.str(J.dict(J.arr(n["hotCommentModels"]).first), "commentContent"),
             intro: (desc.hasPrefix("[") || desc.hasPrefix("{")) ? "" : desc,
-            hero: J.arr(info["auxiliaryPic"]).first as? String ?? "")
+            hero: J.arr(info["auxiliaryPic"]).first as? String ?? "",
+            teamId: (J.arr(info["teamId"]).first as? String)
+                ?? (J.arr(info["teamId"]).first as? NSNumber)?.stringValue ?? "")
     }
     /// 返回 (比赛名, 总评分人数, 对局[], 是否扁平)
     static func scoreTree(_ json: String) -> (name: String, count: Int64, rounds: [ScoreRound], flat: Bool)? {
@@ -445,66 +472,320 @@ enum MatchParser {
         return (J.str(selfNode, "name"), J.long(selfNode, "summedScorePersonCount"),
                 Array(rounds.reversed()), false)
     }
+    /// 评论语音（对照安卓 HupuParser.audioFromComment）：commentAncillaryContents/
+    /// ancillaryContents 中 AUDIO 附件，或直接字段 audioUrl/voiceUrl/audio{url}。
+    static func audio(_ c: [String: Any]) -> (String, Int) {
+        for key in ["commentAncillaryContents", "ancillaryContents"] {
+            for o0 in J.arr(c[key]) {
+                let o = J.dict(o0)
+                let type = [J.str(o, "contentType"), J.str(o, "commentContentType")]
+                    .first { !$0.isEmpty }?.uppercased() ?? ""
+                let url = ["content", "commentContent", "url", "audioUrl", "voiceUrl",
+                           "voice", "audio", "mediaUrl"]
+                    .map { J.str(o, $0) }.first { $0.hasPrefix("http") } ?? ""
+                if url.isEmpty { continue }
+                let looksAudio = [".mp3", ".m4a", ".aac", "audio"]
+                    .contains { url.lowercased().contains($0) }
+                if type != "AUDIO" && !(type.isEmpty && looksAudio) { continue }
+                let dur = J.int(o, "durationInSec") > 0 ? J.int(o, "durationInSec") : J.int(o, "duration")
+                return (url, dur)
+            }
+        }
+        let direct = ["audioUrl", "voiceUrl", "voice", "audio", "mediaUrl"]
+            .map { J.str(c, $0) }.first { $0.hasPrefix("http") } ?? ""
+        if !direct.isEmpty {
+            return (direct, J.int(c, "durationInSec") > 0 ? J.int(c, "durationInSec") : J.int(c, "duration"))
+        }
+        let obj = J.dict(c["audio"])
+        let u = ["url", "src", "audioUrl"].map { J.str(obj, $0) }
+            .first { $0.hasPrefix("http") } ?? ""
+        return (u, u.isEmpty ? 0 : J.int(obj, "durationInSec"))
+    }
     static func comment(_ c: [String: Any]) -> ScoreComment {
         let subs = J.arr(c["subCommentList"]).map { comment(J.dict($0)) }
-            .filter { !$0.content.isEmpty || !$0.images.isEmpty }
+            .filter { !$0.content.isEmpty || !$0.images.isEmpty || !$0.audioUrl.isEmpty }
         let imgs = J.arr(c["commentContentImages"]).map { J.str(J.dict($0), "commentContent") }
             .filter { !$0.isEmpty }
+        let (audioUrl, audioDur) = audio(c)
+        var content = J.str(c, "commentContent")
+        if !audioUrl.isEmpty {  // 剥掉官方语音占位文案，语音条单独渲染
+            content = content.replacingOccurrences(of: "[语音]", with: "")
+                .replacingOccurrences(of: "升级新版本后体验", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         return .init(id: J.str(c, "commentId"),
             user: { let u = J.str(c, "commentUserName"); return u.isEmpty ? "虎扑JR" : u }(),
             head: J.str(c, "commentUserHeadImg"), userId: J.str(c, "commentUserId"),
-            content: J.str(c, "commentContent"), score: J.int(c, "score"),
+            content: content, score: J.int(c, "score"),
             lights: J.long(c, "lightCount"), date: J.str(c, "commentDate"),
             subCount: J.int(c, "subCommentCount") + J.int(c, "descendantCount"),
             images: imgs, subs: subs,
             subjectId: { let v = J.str(J.dict(c["commentKey"]), "subjectId")
-                         return v.isEmpty ? J.str(c, "subjectId") : v }())
+                         return v.isEmpty ? J.str(c, "subjectId") : v }(),
+            hasLight: J.bool(c, "hasLight"), ipLocation: J.str(c, "ipLocation"),
+            audioUrl: audioUrl, audioDuration: audioDur,
+            parentId: J.str(c, "parentCommentId"))
+    }
+    /// getSubGroups 解析（对照安卓 parseSubGroups；实测 football_match 返回两队分组+logo）
+    static func subGroups(_ json: String) -> [ScoreGroup] {
+        let root = J.parse(json)
+        guard J.bool(root, "success") else { return [] }
+        return J.arr(root["data"]).compactMap { g0 in
+            let g = J.dict(g0)
+            let logo = J.arr(g["groupAttributes"]).map(J.dict)
+                .first { J.str($0, "attributeKey") == "logo" }
+                .map { J.str($0, "attributeValue") } ?? ""
+            let grp = ScoreGroup(id: J.long(g, "groupId"), name: J.str(g, "groupName"),
+                                 logo: logo, rootNodeId: J.long(g, "rootNodeId"),
+                                 childCount: J.int(g, "childCount"))
+            return (grp.rootNodeId > 0 && !grp.name.isEmpty) ? grp : nil
+        }
+    }
+    /// groupAndSubNodes 成员 bizId 集合（data.nodePageResult.data[].node）
+    static func groupMemberIds(_ json: String) -> Set<String> {
+        let root = J.parse(json)
+        guard J.bool(root, "success") else { return [] }
+        let arr = J.arr(J.dict(J.dict(root["data"])["nodePageResult"])["data"])
+        return Set(arr.map { J.str(J.dict(J.dict($0)["node"]), "bizId") }.filter { !$0.isEmpty })
     }
     static func comments(_ json: String) -> (list: [ScoreComment], cursor: Int64, hasMore: Bool, total: Int64) {
         let root = J.parse(json)
         if let arr = root["data"] as? [Any] {  // hottest: data 直接是数组
-            return (arr.map { comment(J.dict($0)) }.filter { !$0.content.isEmpty || !$0.images.isEmpty },
+            return (arr.map { comment(J.dict($0)) }
+                        .filter { !$0.content.isEmpty || !$0.images.isEmpty || !$0.audioUrl.isEmpty },
                     0, false, Int64(arr.count))
         }
         let data = J.dict(root["data"])
         let list = J.arr(data["comments"]).map { comment(J.dict($0)) }
-            .filter { !$0.content.isEmpty || !$0.images.isEmpty }
+            .filter { !$0.content.isEmpty || !$0.images.isEmpty || !$0.audioUrl.isEmpty }
         return (list, J.long(J.dict(data["cursor"]), "publishTime"),
                 J.bool(data, "hasMore") && !list.isEmpty, J.long(data, "commentCount"))
     }
 }
 
+/// 热门赛事「项目」归类（对照安卓 HotSport 关键词表，命中即止、顺序即权重）
+enum HotSport {
+    static let table: [(String, [String])] = [
+        ("斯诺克", ["斯诺克", "台球"]), ("乒乓球", ["乒乓球", "WTT", "乒超", "国乒"]),
+        ("羽毛球", ["羽毛球", "BWF", "汤姆斯", "尤伯", "苏迪曼", "汤尤杯"]),
+        ("排球", ["排球", "女排", "男排", "VNL"]),
+        ("网球", ["网球", "WTA", "ATP", "中网", "大师赛", "比利-简-金杯", "温网", "法网", "澳网", "美网"]),
+        ("赛车/F1", ["F1", "一级方程式", "赛车", "拉力", "摩托"]),
+        ("三人篮球", ["三人篮球"]), ("篮球", ["篮球", "NBA", "CBA", "WNBA", "CUBA"]),
+        ("足球", ["足球", "英超", "西甲", "意甲", "德甲", "法甲", "欧冠", "亚冠", "世界杯", "中超"]),
+        ("电子竞技", ["王者荣耀", "英雄联盟", "电竞", "KPL", "LPL", "LCK", "亚运会"]),
+        ("武术", ["武术", "散打", "太极"]), ("综合格斗", ["UFC", "格斗", "拳击", "MMA"]),
+        ("体操", ["体操", "蹦床"]), ("棒球", ["棒球", "垒球"]),
+        ("曲棍球", ["曲棍球", "手球", "水球", "橄榄球"]), ("田径", ["田径", "马拉松", "竞走"]),
+        ("游泳/跳水", ["游泳", "跳水"]), ("冰雪", ["滑雪", "滑冰", "冰球", "冰壶", "短道"]),
+        ("射击/射箭", ["射击", "射箭", "飞碟"]), ("重竞技", ["举重", "摔跤", "柔道", "跆拳道", "击剑"])]
+    static func category(_ m: MatchItem) -> String {
+        let text = m.intro + " " + m.name
+        return table.first { $0.1.contains { text.contains($0) } }?.0 ?? "其他"
+    }
+    /// 当前数据里实际出现的项目（按权重序，「其他」垫底）+ 场次
+    static func counts(_ days: [MatchDay]) -> [(String, Int)] {
+        var counter: [String: Int] = [:]
+        for d in days { for m in d.matches { counter[category(m), default: 0] += 1 } }
+        let order = table.map(\.0) + ["其他"]
+        return counter.sorted {
+            (order.firstIndex(of: $0.key) ?? order.count) < (order.firstIndex(of: $1.key) ?? order.count)
+        }.map { ($0.key, $0.value) }
+    }
+}
+
+/// 筛选持久化（对照安卓 HupuPrefs：球队筛选按频道独立键 score_team_filter_<gameId>；
+/// 热门赛事项目选中集单独存，空集=不筛选。TeamFilterSheet 在 P7 不改，持久化全在 P4 侧）
+enum ScoreFilterStore {
+    static func teamFilter(_ gameId: String) -> Set<String> {
+        guard !gameId.isEmpty else { return [] }
+        return Set(UserDefaults.standard.stringArray(forKey: "score_team_filter_\(gameId)") ?? [])
+    }
+    static func saveTeamFilter(_ gameId: String, _ v: Set<String>) {
+        guard !gameId.isEmpty else { return }
+        UserDefaults.standard.set(Array(v).sorted(), forKey: "score_team_filter_\(gameId)")
+    }
+    static var hotProjects: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "score_hot_selected_projects") ?? []) }
+        set { UserDefaults.standard.set(Array(newValue).sorted(),
+                                        forKey: "score_hot_selected_projects") }
+    }
+}
+
 struct MatchCenterPage: View {
     @EnvironmentObject var store: Store
-    @State var sel = 2  // 默认 NBA（与安卓热度序一致，首屏有数据）
+    @State var sel = 0
     @State var days: [MatchDay] = []; @State var loading = false
-    let games: [(String, String)] = [
-        ("commonhotsports", "热门赛事"), ("lol", "英雄联盟"), ("nba", "NBA"), ("epl", "英超"),
-        ("kog", "王者荣耀"), ("cba", "CBA"), ("soccer", "国际足球"), ("cs2", "CS2"),
-        ("val", "无畏契约"), ("lpl", "LPL"), ("pubg", "绝地求生"), ("pubgmobile", "和平精英"),
-        ("lck", "LCK"), ("worldcup", "世界杯"), ("tennis", "网球"), ("tabletennis", "乒乓球"),
-        ("badminton", "羽毛球"), ("olympics", "奥运会"), ("wnba", "WNBA"), ("cuba", "CUBA"),
-    ]
+    @State var teamFilter: Set<String> = []
+    @State var filterChannel = ""  // teamFilter 当前所属频道，保存时按此键落盘
+    @State var hotProjects: Set<String> = ScoreFilterStore.hotProjects
+    @State var showTeamFilter = false
+    var currentGameId: String { games[safe: sel]?.0 ?? "" }
+    var isHotChannel: Bool { currentGameId == "commonhotsports" }
+    var filterCount: Int { teamFilter.count + (isHotChannel ? hotProjects.count : 0) }
+    var games: [(String, String)] {
+        let base = Prefs7.scoreGames
+        return (Prefs7.hideCommonScore && !base.isEmpty ? [] : [("common", "虎扑评分")]) + base
+    }
+    var shownDays: [MatchDay] {
+        // 热门赛事先按项目维度过滤（选中=只显示选中，空=不筛选），再叠加球队过滤
+        var base = days
+        if isHotChannel && !hotProjects.isEmpty {
+            base = base.compactMap { d in
+                let ms = d.matches.filter { hotProjects.contains(HotSport.category($0)) }
+                return ms.isEmpty ? nil : MatchDay(id: d.id, label: d.label, matches: ms)
+            }
+        }
+        if teamFilter.isEmpty { return base }
+        return base.compactMap { d in
+            let ms = d.matches.filter { m in
+                [m.home?.name, m.away?.name].compactMap { $0 }.contains { teamFilter.contains($0) }
+            }
+            return ms.isEmpty ? nil : MatchDay(id: d.id, label: d.label, matches: ms)
+        }
+    }
+    var allTeams: [String] {
+        // 已选中但今天没比赛的球队也要能取消（对照安卓带 name 持久化的用意）
+        Array(Set(days.flatMap { $0.matches.flatMap { [$0.home?.name, $0.away?.name].compactMap { $0 } } })
+            .union(teamFilter)).sorted()
+    }
     var body: some View {
         VStack(spacing: 0) {
             ChipRow(titles: games.map(\.1), selection: $sel)
                 .onChange(of: sel) { _, v in Task { await load(v) } }
+            // 原生分页跟手（同首页）：每频道一页，滑动切频道
+            TabView(selection: $sel) {
+              ForEach(games.indices, id: \.self) { gi in
+                Group {
+            if games[gi].0 == "common" {
+                CommonScorePage()
+            } else {
             List {
-                ForEach(days) { day in
+                if games[gi].0.hasPrefix("league-") || games[gi].0 == "epl" || games[gi].0 == "soccer" {
+                    Section { NavigationLink { FootballDataPage() } label: {
+                        Label("足球数据（积分榜/射手榜/球队榜）", systemImage: "soccerball") } }
+                }
+                ForEach(shownDays) { day in
                     Section(day.label) {
                         ForEach(day.matches) { m in
-                            if m.bizType.isEmpty { matchRow(m) }
-                            else { NavigationLink { MatchDetailPage(match: m) } label: { matchRow(m) } }
+                            // 未开赛也可点：先进赛前详情（盖章打开），后台换钥匙，
+                            // 换不到显示赛前态而非无导航（对照安卓 ScorePage.openMatch）
+                            NavigationLink { MatchDetailPage(match: m) } label: { matchRow(m) }
                         }
                     }
                 }
                 if loading { HStack { Spacer(); ProgressView(); Spacer() } }
             }.listStyle(.plain)
-            .overlay { if !loading && days.isEmpty {
-                ContentUnavailableView("暂无赛程", systemImage: "sportscourt",
-                                       description: Text("下拉刷新或换个频道")) } }
+            .overlay { if !loading && shownDays.isEmpty {
+                ContentUnavailableView(days.isEmpty ? "暂无赛程" : "筛选后无比赛",
+                                       systemImage: "sportscourt",
+                                       description: Text(days.isEmpty ? "下拉刷新或换个频道"
+                                                                      : "调整或清除筛选")) } }
             .refreshable { await load(sel) }
-        }.navigationTitle("评分").task { await load(sel) }
+            }
+                }.tag(gi)
+              }
+            }.tabViewStyle(.page(indexDisplayMode: .never))
+        }.navigationTitle("评分")
+        .toolbar {
+            // 顶栏调整选项（原生 Menu）：评分频道增删排序/隐藏虎扑评分/球队过滤/数据入口
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    NavigationLink { ChannelPickerPage(
+                        title: "评分频道",
+                        all: Prefs7.allScoreGames.map { .init(name: $0.1, path: $0.0) },
+                        key: "scoreChannelsV1", limit: 20) }
+                    label: { Label("调整评分频道", systemImage: "slider.horizontal.3") }
+                    Button { Prefs7.hideCommonScore.toggle(); sel = 0; Task { await load(0) } }
+                    label: { Label(Prefs7.hideCommonScore ? "显示虎扑评分" : "隐藏虎扑评分",
+                                   systemImage: "star.circle") }
+                    Button { showTeamFilter = true }
+                    label: { Label(filterCount == 0 ? "筛选" : "筛选(\(filterCount))",
+                                   systemImage: "line.3.horizontal.decrease.circle") }
+                    NavigationLink { FootballDataPage() }
+                    label: { Label("足球数据（积分/球员/球队榜）", systemImage: "soccerball") }
+                    NavigationLink { NbaStatsPage() }
+                    label: { Label("NBA数据", systemImage: "sportscourt") }
+                } label: { Image(systemName: "slider.horizontal.3") }
+            }
+        }
+        .onAppear {
+            // 频道调整后回页即时生效（桥接 scoreChannelsV1 → scoreGamesV1）
+            if let c = Prefs7.channels("scoreChannelsV1") {
+                Prefs7.setStrings("scoreGamesV1", c.map(\.path))
+            }
+            if sel >= games.count { sel = 0 }
+        }
+        .sheet(isPresented: $showTeamFilter) {
+            if isHotChannel { hotFilterSheet }
+            else { TeamFilterSheet(teams: allTeams, selected: $teamFilter) }
+        }
+        .onChange(of: teamFilter) { _, v in ScoreFilterStore.saveTeamFilter(filterChannel, v) }
+        .onChange(of: hotProjects) { _, v in ScoreFilterStore.hotProjects = v }
+        .task {
+            // 默认落虎扑评分（对照安卓 commonOpen 默认 true；隐藏时落第一个赛事），
+            // 不再强制跳 NBA
+            sel = 0
+            await load(sel)
+            // 直播 30 秒轮询（对照安卓 MatchDetailPage.kt:201/ScorePage.kt:1276）：
+            // 有进行中比赛时定时刷新赛程，无直播不打扰
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                if days.flatMap(\.matches).contains(where: { $0.statusDesc.contains("进行") || $0.statusDesc.contains("直播") }) {
+                    await load(sel)
+                }
+            }
+        }
+    }
+    /// 热门赛事筛选面板：项目维度 + 球队维度（对照安卓 1.246 合并面板；
+    /// P7 的 TeamFilterSheet 只有球队，故热门频道在 P4 侧用自己的面板）
+    var hotFilterSheet: some View {
+        NavigationStack {
+            List {
+                Section("项目（空选=全部）") {
+                    ForEach(HotSport.counts(days), id: \.0) { item in
+                        Button {
+                            if hotProjects.contains(item.0) { hotProjects.remove(item.0) }
+                            else { hotProjects.insert(item.0) }
+                        } label: {
+                            HStack {
+                                Text(item.0).foregroundStyle(.primary)
+                                Text("\(item.1) 场").font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                                if hotProjects.contains(item.0) {
+                                    Image(systemName: "checkmark").foregroundStyle(.red) }
+                            }
+                        }
+                    }
+                    // 已选中但当前数据里没出现的项目也要能取消
+                    ForEach(hotProjects.filter { p in
+                        !HotSport.counts(days).contains { $0.0 == p } }.sorted(), id: \.self) { p in
+                        Button { hotProjects.remove(p) } label: {
+                            HStack { Text(p).foregroundStyle(.primary); Spacer()
+                                Image(systemName: "checkmark").foregroundStyle(.red) }
+                        }
+                    }
+                }
+                Section("球队（空选=全部）") {
+                    ForEach(allTeams, id: \.self) { t in
+                        Button {
+                            if teamFilter.contains(t) { teamFilter.remove(t) }
+                            else { teamFilter.insert(t) }
+                        } label: {
+                            HStack { Text(t).foregroundStyle(.primary); Spacer()
+                                if teamFilter.contains(t) {
+                                    Image(systemName: "checkmark").foregroundStyle(.red) } }
+                        }
+                    }
+                }
+            }.navigationTitle("筛选")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("清除") { hotProjects = []; teamFilter = [] } }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { showTeamFilter = false } }
+            }
+        }
     }
     func matchRow(_ m: MatchItem) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -527,6 +808,7 @@ struct MatchCenterPage: View {
                 if !m.timeText.isEmpty { Text(m.timeText) }
                 if !m.scoreCount.isEmpty { Text(m.scoreCount) }
             }.font(.caption2).foregroundStyle(.secondary)
+            MatchTopPlayerPreview(match: m)
         }.padding(.vertical, 2)
     }
     func teamCell(_ t: MatchTeam) -> some View {
@@ -537,10 +819,34 @@ struct MatchCenterPage: View {
             Text(t.name).lineLimit(1)
         }.frame(maxWidth: 130, alignment: .leading)
     }
+    // 频道赛程内存缓存（对照安卓 HupuCache.kt:14 节流去重）：60 秒内切回不重拉
+    static var scheduleCache: [String: (Date, [MatchDay])] = [:]
     func load(_ v: Int) async {
-        loading = true; defer { loading = false }
+        guard games.indices.contains(v) else { return }
+        // 切频道读该频道自己的球队筛选（按频道分别持久化，互不影响）；
+        // 先切 filterChannel 再赋值，避免 onChange 把新频道的筛选写进旧频道键
+        if filterChannel != games[v].0 {
+            filterChannel = games[v].0
+            teamFilter = ScoreFilterStore.teamFilter(games[v].0)
+            days = []  // 切频道先清旧赛程，避免上一频道数据串台显示
+        }
+        if games[v].0 == "common" { return }
         let gid = games[v].0
-        if gid == "soccer" {
+        if let c = Self.scheduleCache[gid], Date().timeIntervalSince(c.0) < 60, !c.1.isEmpty {
+            days = c.1; return
+        }
+        loading = true; defer { loading = false }
+        if gid.hasPrefix("league-") {
+            // 联赛评分频道：国际足球聚合赛程按联赛名过滤，空则空态不冒充
+            let name = games[v].1
+            if let h = await fetchRaw("https://m.hupu.com/soccer/schedule",
+                                       referer: "https://m.hupu.com/", mobile: true) {
+                days = MatchParser.soccerSchedule(h).compactMap { d -> MatchDay? in
+                    let ms = d.matches.filter { $0.intro.contains(name) || $0.name.contains(name) }
+                    return ms.isEmpty ? nil : MatchDay(id: d.id, label: d.label, matches: ms)
+                }
+            }
+        } else if gid == "soccer" {
             if let h = await fetchRaw("https://m.hupu.com/soccer/schedule",
                                        referer: "https://m.hupu.com/", mobile: true) {
                 days = MatchParser.soccerSchedule(h)
@@ -550,6 +856,7 @@ struct MatchCenterPage: View {
             referer: "https://bbs.hupu.com/") {
             days = MatchParser.schedule(j)
         }
+        if !days.isEmpty { Self.scheduleCache[gid] = (Date(), days) }
     }
 }
 
@@ -559,38 +866,188 @@ struct MatchDetailPage: View {
     @State var title = ""; @State var total: Int64 = 0
     @State var rounds: [ScoreRound] = []; @State var flat = false
     @State var roundSel = 0; @State var loading = true; @State var failed = false
+    @State var preMatch = false  // 未开赛赛前态（换不到评分钥匙，非加载失败）
+    @State var groups: [ScoreGroup] = []
+    @State var groupMembers: [Int64: Set<String>] = [:]
+    @State var groupSel = "all"
+    var roundPlayers: [ScorePlayer] { rounds[safe: roundSel]?.players ?? [] }
+    /// 分组条（对照安卓 buildTreeGroupTabs）：服务端分组优先（成员与本局有交集、
+    /// 按名去重），无服务端分组时用赛程卡两队 teamId 本地过滤 + 趣评（中立角色）。
+    var groupTabs: [(String, String)] {
+        let ids = Set(roundPlayers.map(\.id))
+        var seen = Set<String>()
+        let server = groups.filter { g in
+            guard let mem = groupMembers[g.id], !mem.isEmpty,
+                  mem.contains(where: { ids.contains($0) }),
+                  !seen.contains(g.name) else { return false }
+            seen.insert(g.name); return true
+        }
+        if !server.isEmpty {
+            return [("all", "全部")] + server.map { ("g-\($0.id)", $0.name) }
+        }
+        let teams = [match.home, match.away].compactMap { $0 }
+            .filter { t in !t.id.isEmpty && roundPlayers.contains { $0.teamId == t.id } }
+        let hasNeutral = roundPlayers.contains { $0.teamId.isEmpty }
+        guard !teams.isEmpty && (teams.count >= 2 || hasNeutral) else { return [] }
+        return [("all", "全部")] + teams.map { ($0.id, $0.name) }
+            + (hasNeutral ? [("fun", "趣评")] : [])
+    }
+    var effectiveGroup: String {
+        groupTabs.contains { $0.0 == groupSel } ? groupSel : "all"
+    }
     var players: [ScorePlayer] {
-        (rounds[safe: roundSel]?.players ?? []).sorted {
-            (Double($0.scoreAvg) ?? 0) > (Double($1.scoreAvg) ?? 0) }
+        let base: [ScorePlayer]
+        switch effectiveGroup {
+        case "all": base = roundPlayers
+        case "fun": base = roundPlayers.filter { $0.teamId.isEmpty }
+        default:
+            if effectiveGroup.hasPrefix("g-"),
+               let gid = Int64(effectiveGroup.dropFirst(2)),
+               let mem = groupMembers[gid], !mem.isEmpty {
+                base = roundPlayers.filter { mem.contains($0.id) }
+            } else {
+                base = roundPlayers.filter { $0.teamId == effectiveGroup }
+            }
+        }
+        return base.sorted { (Double($0.scoreAvg) ?? 0) > (Double($1.scoreAvg) ?? 0) }
+    }
+    var isNotStarted: Bool {
+        match.statusDesc.contains("未开始") || match.statusDesc.contains("取消")
+            || match.statusDesc.contains("延期")
     }
     var body: some View {
         List {
-            Section {
-                Text(title.isEmpty ? (match.intro.isEmpty ? match.name : match.intro) : title)
-                    .font(.headline)
-                if let h = match.home, let a = match.away {
-                    Text("\(h.name) \(h.score) : \(a.score) \(a.name)").font(.subheadline)
+            Section { scoreboard }
+            if preMatch {
+                Section("赛前详情") {
+                    Label(isNotStarted ? "比赛尚未开始，评分将在开赛后开放"
+                                       : "评分暂未开放",
+                          systemImage: "clock")
+                    if !match.timeText.isEmpty {
+                        LabeledContent("开赛时间", value: match.timeText) }
+                    Button("刷新（开赛后点此进评分）") { Task { await load() } }
                 }
-                HStack(spacing: 12) {
-                    if !match.statusDesc.isEmpty { Text(match.statusDesc) }
-                    if total > 0 { Text("\(total) 人评分") }
-                    if !match.scoreCount.isEmpty { Text(match.scoreCount) }
-                }.font(.caption).foregroundStyle(.secondary)
             }
             if !flat && rounds.count > 1 {
                 Section { ChipRow(titles: rounds.map { $0.name.isEmpty ? "对局" : $0.name },
                                   selection: $roundSel) }
             }
-            Section(flat ? "球员评分" : "本局球员评分") {
-                ForEach(players) { p in
-                    NavigationLink { PlayerDetailPage(player: p) } label: { playerRow(p) }
+            if groupTabs.count > 1 {
+                Section {
+                    ChipRow(titles: groupTabs.map(\.1),
+                            selection: Binding(
+                                get: { groupTabs.firstIndex { $0.0 == effectiveGroup } ?? 0 },
+                                set: { groupSel = groupTabs[$0].0 }))
                 }
-                if loading { HStack { Spacer(); ProgressView(); Spacer() } }
-                else if failed { Button("评分树加载失败，点击重试") { Task { await load() } } }
-                else if players.isEmpty { Text("暂无球员评分").foregroundStyle(.secondary) }
+            }
+            // 重大事件：球员 intro 含进球/黄牌/红牌/助攻（虎扑客户端口径）
+            let events = roundPlayers.filter { p in
+                ["进球","黄牌","红牌","助攻","点球","乌龙"].contains { k in p.intro.contains(k) } }
+            if !events.isEmpty {
+                Section("重大事件") {
+                    ForEach(events) { p in
+                        HStack {
+                            Text(p.name)
+                            Spacer()
+                            Text(p.intro).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            if match.bizType == "football_match" {
+                Section("比赛技术统计") {
+                    // 单场控球/射门等技术统计虎扑与懂球帝均无公开接口（安卓原版亦无），
+                    // 以懂球帝本联赛榜单（射手/助攻/射门/控球等）+ 本场球员评分替代，不编造。
+                    // 入口按比赛介绍识别当前联赛，不再跳默认英超；识别不出才进全部赛事页选。
+                    if let cid = DqData.compId(forMatchText: match.intro + " " + match.name + " " + title),
+                       let cname = DqData.competitions.first(where: { $0.0 == cid })?.1 {
+                        NavigationLink {
+                            FootballDataPage(initialCompId: cid, embedded: true)
+                        } label: {
+                            Label("\(cname)数据（积分榜/射手榜/球队榜）", systemImage: "soccerball") }
+                    } else {
+                        NavigationLink { FootballDataPage() } label: {
+                            Label("足球数据（选择赛事看积分榜/射手榜/球队榜）",
+                                  systemImage: "soccerball") }
+                    }
+                    if !roundPlayers.isEmpty {
+                        let top = roundPlayers.sorted {
+                            (Double($0.scoreAvg) ?? 0) > (Double($1.scoreAvg) ?? 0)
+                        }.prefix(3).map { "\($0.name) \($0.scoreAvg)" }.joined(separator: " · ")
+                        LabeledContent("本场评分前三", value: top)
+                    }
+                }
+            }
+            if !preMatch {
+                Section(flat ? "球员评分" : "本局球员评分") {
+                    ForEach(players) { p in
+                        NavigationLink { PlayerDetailPage(player: p) } label: { playerRow(p) }
+                    }
+                    if loading { HStack { Spacer(); ProgressView(); Spacer() } }
+                    else if failed { Button("评分树加载失败，点击重试") { Task { await load() } } }
+                    else if players.isEmpty {
+                        Text(roundPlayers.isEmpty ? "暂无球员评分" : "该分组暂无评分")
+                            .foregroundStyle(.secondary) }
+                }
             }
         }.navigationTitle("比赛详情").navigationBarTitleDisplayMode(.inline)
+        .refreshable { await load() }
+        .toolbar { if match.bizType == "basketball_match" {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink { NbaStatsPage() } label: { Label("数据统计", systemImage: "chart.bar") }
+            } } }
         .task { await load() }
+    }
+    /// 记分板（对照安卓 ScoreboardBanner）：状态胶囊 + 两队队标/队名 + 比分或 VS + 时间，
+    /// 胜方队名加粗。数据全来自赛程卡，不需新接口。
+    var scoreboard: some View {
+        VStack(spacing: 10) {
+            Text(title.isEmpty ? (match.intro.isEmpty ? match.name : match.intro) : title)
+                .font(.headline).multilineTextAlignment(.center)
+            HStack(spacing: 6) {
+                Circle().fill(match.statusDesc.contains("进行") ? Color.red : Color.secondary)
+                    .frame(width: 7, height: 7)
+                Text(match.statusDesc.isEmpty ? "—" : match.statusDesc)
+                    .font(.caption).foregroundStyle(.secondary)
+                if total > 0 {
+                    Text("· \(total) 人评分").font(.caption).foregroundStyle(.secondary) }
+            }
+            // 比赛表述：赛事/轮次（intro），标题已含则不重复
+            if !match.intro.isEmpty, !title.contains(match.intro) {
+                Text(match.intro).font(.subheadline).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            if let h = match.home, let a = match.away {
+                let hs = Int(h.score), aws = Int(a.score)
+                HStack(alignment: .top) {
+                    teamSide(h, won: hs != nil && aws != nil && hs! > aws!)
+                    VStack(spacing: 2) {
+                        if let hs, let aws {
+                            Text("\(hs) - \(aws)").font(.title.bold().monospacedDigit())
+                        } else {
+                            Text("VS").font(.title3.bold()).foregroundStyle(.secondary)
+                        }
+                        if !match.timeText.isEmpty {
+                            Text(match.timeText).font(.caption2).foregroundStyle(.secondary) }
+                    }.frame(width: 110)
+                    teamSide(a, won: hs != nil && aws != nil && aws! > hs!)
+                }
+            } else if !match.timeText.isEmpty {
+                Text(match.timeText).font(.caption).foregroundStyle(.secondary)
+            }
+        }.frame(maxWidth: .infinity).padding(.vertical, 4)
+    }
+    func teamSide(_ t: MatchTeam, won: Bool) -> some View {
+        VStack(spacing: 6) {
+            if let u = URL(string: t.logo), !t.logo.isEmpty {
+                RetryAsyncImage(url: u).frame(width: 44, height: 44).clipped()
+            } else {
+                Image(systemName: "shield").font(.title).foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+            }
+            Text(t.name).font(.subheadline).fontWeight(won ? .bold : .regular)
+                .lineLimit(1).multilineTextAlignment(.center)
+        }.frame(maxWidth: .infinity)
     }
     func playerRow(_ p: ScorePlayer) -> some View {
         HStack(spacing: 10) {
@@ -617,8 +1074,15 @@ struct MatchDetailPage: View {
             }
         }.padding(.vertical, 2)
     }
+    func treePage(bizType: String, bizNo: String, page: Int) async -> [String: Any]? {
+        guard let j = await fetchRaw(
+            "https://games.mobileapi.hupu.com/1/8.0.99/bplcommentapi/bpl/score_tree/getCurAndSubNodeByBizKey?outBizType=\(bizType)&outBizNo=\(bizNo)&relation=CHILD&page=\(page)&pageSize=50",
+            referer: "https://bbs.hupu.com/") else { return nil }
+        return J.parse(j)
+    }
     func load() async {
         loading = true; failed = false; defer { loading = false }
+        // 盖章式打开：页面先出（记分板/赛前信息），后台换钥匙再拉评分树
         var bizNo = match.bizNo
         if bizNo.isEmpty && match.bizType == "football_match" {
             if let r = await fetchRaw(
@@ -628,14 +1092,18 @@ struct MatchDetailPage: View {
                 bizNo = String(r[m.upperBound...].prefix { $0.isNumber })
             }
         }
-        guard !bizNo.isEmpty else { failed = true; return }
+        guard !match.bizType.isEmpty, !bizNo.isEmpty else {
+            // 未开赛换不到钥匙是赛前态，不是失败；已开赛换不到才算失败可重试
+            preMatch = isNotStarted || match.bizType.isEmpty
+            failed = !preMatch
+            return
+        }
+        preMatch = false
         // 评分树分页聚合（pageSize=50，totalCount 超额翻页，最多 10 页）
         var page = 1, merged: [String: Any]? = nil
         while page <= 10 {
-            guard let j = await fetchRaw(
-                "https://games.mobileapi.hupu.com/1/8.0.99/bplcommentapi/bpl/score_tree/getCurAndSubNodeByBizKey?outBizType=\(match.bizType)&outBizNo=\(bizNo)&relation=CHILD&page=\(page)&pageSize=50",
-                referer: "https://bbs.hupu.com/") else { break }
-            let root = J.parse(j)
+            guard let root = await treePage(bizType: match.bizType, bizNo: bizNo, page: page)
+            else { break }
             let pr = J.dict(J.dict(root["data"])["pageResult"])
             let items = J.arr(pr["data"]); let totalCount = J.long(pr, "totalCount")
             if merged == nil { merged = root }
@@ -649,12 +1117,78 @@ struct MatchDetailPage: View {
             if items.isEmpty || Int64(have) >= totalCount { break }
             page += 1
         }
-        guard let merged,
-              let data = try? JSONSerialization.data(withJSONObject: merged),
-              let tree = MatchParser.scoreTree(String(data: data, encoding: .utf8) ?? "")
+        guard var merged else { failed = true; return }
+        // 第二层 subNodes 补拉（对照安卓 fetchScoreTree）：对局 subNodeCount 大于
+        // 实给 subNodes 时以该对局为 root 子请求 CHILD 补全（替补/教练/BP 聚合项）
+        var data = J.dict(merged["data"]); var pr = J.dict(data["pageResult"])
+        var items = J.arr(pr["data"]).map(J.dict)
+        for i in items.indices {
+            let node = J.dict(items[i]["node"])
+            let subs = J.arr(items[i]["subNodes"])
+            let subCount = J.long(items[i], "subNodeCount")
+            guard subCount > Int64(subs.count),
+                  !J.str(node, "bizType").isEmpty, !J.str(node, "bizId").isEmpty,
+                  let full = await treePage(bizType: J.str(node, "bizType"),
+                                            bizNo: J.str(node, "bizId"), page: 1)
+            else { continue }
+            let fullItems = J.arr(J.dict(J.dict(full["data"])["pageResult"])["data"])
+            if fullItems.count > subs.count { items[i]["subNodes"] = fullItems }
+        }
+        pr["data"] = items; data["pageResult"] = pr; merged["data"] = data
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: merged),
+              let tree = MatchParser.scoreTree(String(data: jsonData, encoding: .utf8) ?? "")
         else { failed = true; return }
         title = tree.name; total = tree.count; rounds = tree.rounds; flat = tree.flat
-        roundSel = 0
+        roundSel = 0; groupSel = "all"
+        await loadGroups(bizNo: bizNo)
+    }
+    /// 服务端分组 + 成员（getSubGroups/groupAndSubNodes，对照安卓 ScorePage 预取）
+    func loadGroups(bizNo: String) async {
+        guard let j = await fetchRaw(
+            "https://games.mobileapi.hupu.com/1/8.0.99/bplcommentapi/bpl/score_tree/getSubGroups?outBizType=\(match.bizType)&outBizNo=\(bizNo)",
+            referer: "https://m.hupu.com/score/detail.html") else { return }
+        let gs = MatchParser.subGroups(j)
+        groups = gs
+        var members: [Int64: Set<String>] = [:]
+        for g in gs {
+            if let gj = await fetchRaw(
+                "https://games.mobileapi.hupu.com/1/8.0.99/bplcommentapi/bff/bpl/score_tree/groupAndSubNodes?nodeId=\(g.rootNodeId)&queryType=default&page=1&pageSize=50",
+                referer: "https://m.hupu.com/score/detail.html") {
+                members[g.id] = MatchParser.groupMemberIds(gj)
+            }
+        }
+        groupMembers = members
+    }
+}
+
+/// 评论语音气泡：点按播放/暂停（AVPlayer 单实例，离开即停）
+struct VoiceBubble: View {
+    let url: String; var duration: Int = 0
+    @State var player: AVPlayer? = nil
+    @State var playing = false
+    var body: some View {
+        Button {
+            if playing { player?.pause(); playing = false; return }
+            if player == nil, let u = URL(string: url) {
+                try? AVAudioSession.sharedInstance().setCategory(.playback)
+                try? AVAudioSession.sharedInstance().setActive(true)
+                player = AVPlayer(url: u)
+                NotificationCenter.default.addObserver(
+                    forName: AVPlayerItem.didPlayToEndTimeNotification,
+                    object: player?.currentItem, queue: .main) { _ in
+                    Task { @MainActor in playing = false }
+                }
+            }
+            player?.play(); playing = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: playing ? "pause.circle.fill" : "play.circle.fill")
+                Image(systemName: "waveform")
+                if duration > 0 { Text("\(duration)\"").font(.caption) }
+            }.padding(.horizontal, 10).padding(.vertical, 6)
+            .background(Color.gray.opacity(0.12), in: Capsule())
+        }.buttonStyle(.plain)
+        .onDisappear { player?.pause(); playing = false }
     }
 }
 
@@ -665,10 +1199,14 @@ struct PlayerDetailPage: View {
     @State var intro = ""; @State var dist: [(String, Int64)] = []; @State var hottest: [String] = []
     @State var comments: [ScoreComment] = []; @State var cursor: Int64 = 0
     @State var hasMore = false; @State var commentTotal: Int64 = 0
-    @State var seg = 0  // 0最新 1最热
+    @State var seg = Prefs7.scoreSort == "brightest" ? 1 : 0  // 0最新/最早 1最亮
     @State var loading = true; @State var loadingMore = false
     @State var expanded: Set<String> = []; @State var subCache: [String: [ScoreComment]] = [:]
-    @State var litIds: Set<String> = []; @State var lightMsg = ""
+    @State var subCursor: [String: Int64] = [:]; @State var subHasMore: [String: Bool] = [:]
+    @State var subLoadingMore: Set<String> = []
+    // 点亮：本地乐观覆盖优先，否则读服务端 hasLight（对照安卓 lightState ?: c.hasLight）
+    @State var litOverride: [String: Bool] = [:]
+    @State var myScore = 0; @State var voteEpoch = 0; @State var commentTick = 0
     var body: some View {
         List {
             Section {
@@ -703,26 +1241,17 @@ struct PlayerDetailPage: View {
                     }
                 }
             }
-            Section { ScoreVoteView(bizType: player.bizType, bizNo: player.id) }
+            Section {
+                // 我的评分以服务端 userScore 为准回显（loadSelf 写入本地记录后
+                // 用 voteEpoch 重建打分控件，使其读到最新值）
+                ScoreVoteView(bizType: player.bizType, bizNo: player.id) { commentTick += 1 }.id(voteEpoch)
+            }
             if !hottest.isEmpty {
                 Section("热评") { ForEach(hottest, id: \.self) { EmojiText(text: $0) } }
             }
-            Section {
-                Picker("", selection: $seg) { Text("最新").tag(0); Text("最热").tag(1) }
-                    .pickerStyle(.segmented)
-                    .onChange(of: seg) { _, _ in Task { await loadComments(reset: true) } }
-            }
-            Section("评论（\(commentTotal)）") {
-                ForEach(comments) { c in commentRow(c, depth: 0) }
-                if loading { HStack { Spacer(); ProgressView(); Spacer() } }
-                else if comments.isEmpty { Text("暂无评论").foregroundStyle(.secondary) }
-                if hasMore && seg == 0 {
-                    Button(loadingMore ? "加载中…" : "加载更多") {
-                        Task { await loadComments(reset: false) } }.disabled(loadingMore)
-                }
-            }
+            PlayerCommentSection(player: player).id(commentTick)
         }.navigationTitle("球员详情").navigationBarTitleDisplayMode(.inline)
-        .task { await loadSelf(); await loadComments(reset: true) }
+        .task { await loadSelf() }
     }
     func commentRow(_ c: ScoreComment, depth: Int) -> AnyView {
         AnyView(VStack(alignment: .leading, spacing: 6) {
@@ -734,13 +1263,17 @@ struct PlayerDetailPage: View {
                 if c.score > 0 { Text("\(c.score)分").font(.caption).foregroundStyle(.red) }
                 Spacer()
                 Button { Task { await toggleLight(c) } } label: {
-                    Label("\(c.lights + (litIds.contains(c.id) ? 1 : 0))",
-                          systemImage: litIds.contains(c.id) ? "hand.thumbsup.fill" : "hand.thumbsup")
+                    let lit = litOverride[c.id] ?? c.hasLight
+                    // lightCount 已含服务端点亮，增减按与 hasLight 的差值算
+                    let delta = (lit ? 1 : 0) - (c.hasLight ? 1 : 0)
+                    Label("\(c.lights + Int64(delta))",
+                          systemImage: lit ? "hand.thumbsup.fill" : "hand.thumbsup")
                         .font(.caption)
-                        .foregroundStyle(litIds.contains(c.id) ? .red : .secondary)
+                        .foregroundStyle(lit ? .red : .secondary)
                 }.buttonStyle(.plain)
             }
             if !c.content.isEmpty { EmojiText(text: Parser.strip(c.content)) }
+            if !c.audioUrl.isEmpty { VoiceBubble(url: c.audioUrl, duration: c.audioDuration) }
             ForEach(c.images, id: \.self) { img in
                 if let u = URL(string: img) {
                     RetryAsyncImage(url: u).frame(height: 160).clipShape(RoundedRectangle(cornerRadius: 8)).clipped()
@@ -748,6 +1281,8 @@ struct PlayerDetailPage: View {
             }
             HStack(spacing: 14) {
                 if !c.date.isEmpty { Text(c.date).font(.caption2).foregroundStyle(.secondary) }
+                if !c.ipLocation.isEmpty {
+                    Text(c.ipLocation).font(.caption2).foregroundStyle(.secondary) }
                 if depth == 0 && c.subCount > 0 {
                     Button(expanded.contains(c.id) ? "收起回复" : "\(c.subCount) 条回复") {
                         Task { await toggleSubs(c) } }.font(.caption)
@@ -758,6 +1293,12 @@ struct PlayerDetailPage: View {
                     commentRow(s, depth: 1).padding(.leading, 18)
                         .overlay(alignment: .leading) {
                             Rectangle().fill(Color.gray.opacity(0.25)).frame(width: 2) }
+                }
+                if subHasMore[c.id] == true {
+                    Button(subLoadingMore.contains(c.id) ? "加载中…" : "加载更多回复") {
+                        Task { await loadMoreSubs(c) }
+                    }.font(.caption).disabled(subLoadingMore.contains(c.id))
+                        .padding(.leading, 18)
                 }
             } else if depth == 0 && !c.subs.isEmpty {
                 ForEach(c.subs.prefix(2)) { s in
@@ -772,11 +1313,12 @@ struct PlayerDetailPage: View {
     func toggleLight(_ c: ScoreComment) async {
         guard store.loggedIn else { ToastCenter.shared.show("请先在「我的」页登录"); return }
         guard !c.subjectId.isEmpty else { ToastCenter.shared.show("该评论无点亮标识"); return }
-        let on = !litIds.contains(c.id)
-        if on { litIds.insert(c.id) } else { litIds.remove(c.id) }  // 乐观更新，失败回滚
+        let cur = litOverride[c.id] ?? c.hasLight
+        let on = !cur
+        litOverride[c.id] = on  // 乐观更新，失败回滚
         if let e = await GamesWrite.commentLight(subjectId: c.subjectId, commentId: c.id,
                                                  on: on, cookie: store.cookie) {
-            if on { litIds.remove(c.id) } else { litIds.insert(c.id) }
+            litOverride[c.id] = cur
             ToastCenter.shared.show(e)
         }
     }
@@ -787,10 +1329,23 @@ struct PlayerDetailPage: View {
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         if let j = await fetchRaw(
             "https://games.mobileapi.hupu.com/1/8.0.99/bplcommentapi/bpl/comment/list/primarySingleRow/subCommentList?publishTime=\(now)&outBizType=\(player.bizType)&outBizNo=\(player.id)&queryType=latest&parentCommentId=\(c.id)&pageSize=20&clientCode=&cid=",
-            referer: "https://m.hupu.com/") {
+            referer: "https://m.hupu.com/", cookie: store.cookie) {
             let r = MatchParser.comments(j)
             subCache[c.id] = r.list.isEmpty ? c.subs : r.list
+            subCursor[c.id] = r.cursor; subHasMore[c.id] = r.hasMore
         } else { subCache[c.id] = c.subs }
+    }
+    /// 楼中楼翻页（primarySingleRow/getMore，publishTime=上一页 cursor，对照安卓 fetchSubCommentsMore）
+    func loadMoreSubs(_ c: ScoreComment) async {
+        guard let cur = subCursor[c.id], cur > 0 else { subHasMore[c.id] = false; return }
+        subLoadingMore.insert(c.id); defer { subLoadingMore.remove(c.id) }
+        guard let j = await fetchRaw(
+            "https://games.mobileapi.hupu.com/1/8.0.99/bplcommentapi/bpl/comment/list/primarySingleRow/getMore?publishTime=\(cur)&outBizType=\(player.bizType)&outBizNo=\(player.id)&queryType=latest&parentCommentId=\(c.id)&pageSize=20&clientCode=&cid=",
+            referer: "https://m.hupu.com/", cookie: store.cookie) else { return }
+        let r = MatchParser.comments(j)
+        let seen = Set((subCache[c.id] ?? []).map(\.id))
+        subCache[c.id] = (subCache[c.id] ?? []) + r.list.filter { !seen.contains($0.id) }
+        subCursor[c.id] = r.cursor; subHasMore[c.id] = r.hasMore
     }
     func loadSelf() async {
         guard let j = await fetchRaw(
@@ -806,6 +1361,13 @@ struct PlayerDetailPage: View {
         dist = d.keys.sorted { (Double($0) ?? 0) > (Double($1) ?? 0) }
             .map { ($0, J.long(d, $0)) }
         hottest = J.arr(det["hottestComments"]).compactMap { $0 as? String }.filter { !$0.isEmpty }
+        // 我的评分读服务端 userScore（登录态 detail.userScore，0=未打分，对照安卓 1.64）；
+        // 登录时以服务端为准覆盖本地记录，未登录不碰本地
+        if store.loggedIn {
+            myScore = J.int(det, "userScore")
+            MyScoreStore.set(player.bizType + "/" + player.id, myScore)
+            voteEpoch += 1
+        }
     }
     func loadComments(reset: Bool) async {
         if reset { loading = true; cursor = 0 } else { loadingMore = true }
@@ -817,7 +1379,8 @@ struct PlayerDetailPage: View {
             let pt = cursor > 0 ? cursor : Int64(Date().timeIntervalSince1970 * 1000)
             url = "https://games.mobileapi.hupu.com/1/8.0.99/bplcommentapi/bpl/comment/list/primarySingleRow?outBizType=\(player.bizType)&outBizNo=\(player.id)&order=desc&queryType=latest&publishTime=\(pt)&page=1&pageSize=20&clientCode=&cid="
         }
-        guard let j = await fetchRaw(url, referer: "https://m.hupu.com/") else { return }
+        guard let j = await fetchRaw(url, referer: "https://m.hupu.com/",
+                                     cookie: store.cookie) else { return }
         let r = MatchParser.comments(j)
         if reset { comments = r.list } else {
             let seen = Set(comments.map(\.id)); comments += r.list.filter { !seen.contains($0.id) }
@@ -1050,6 +1613,32 @@ struct StickerSheet: View {
 }
 
 /// 评论表情栏：官方表情横滑 + 表情包入口（替代 P3 文字表情降级版）
+/// 发评论栏：限宽防表情横滑撑出屏幕、发送按钮固定不被挤、圆角玻璃面。
+/// 配合详情页 .toolbar(.hidden, for:.tabBar) 不再与底栏重叠。
+struct CommentBar: View {
+    @Binding var text: String
+    let placeholder: String
+    let enabled: Bool
+    let onSend: () -> Void
+    var body: some View {
+        VStack(spacing: 6) {
+            EmojiBar(text: $text).frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
+                TextField(placeholder, text: $text).textFieldStyle(.roundedBorder)
+                    .layoutPriority(1)
+                Button("发送") { onSend() }
+                    .disabled(!enabled || text.isEmpty)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .padding(8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+        .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.25), lineWidth: 0.5))
+        .padding(.horizontal, 8).padding(.bottom, 4)
+        .frame(maxWidth: .infinity)
+    }
+}
+
 struct EmojiBar: View {
     @Binding var text: String
     @State var showSheet = false
@@ -1072,6 +1661,7 @@ struct EmojiBar: View {
                 }.padding(.horizontal, 8)
             }
             if text.contains("[") { EmojiText(text: text).font(.caption).padding(.horizontal, 8) }
-        }.sheet(isPresented: $showSheet) { StickerSheet(text: $text) }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+        .sheet(isPresented: $showSheet) { StickerSheet(text: $text) }
     }
 }

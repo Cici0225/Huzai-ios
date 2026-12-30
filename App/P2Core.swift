@@ -240,16 +240,22 @@ struct HtmlContent: View {
         VStack(alignment: .leading, spacing: 10) {
             ForEach(blocks) { b in blockView(b) }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .fullScreenCover(item: $viewer) { u in ImageViewer(urls: [u], index: 0) }
     }
     func blockView(_ b: HtmlBlock) -> AnyView {
         switch b {
         case .paragraph(let a):
-            return AnyView(Text(a).font(.system(size: fontSize)).textSelection(.enabled))
+            return AnyView(Text(a).font(.system(size: fontSize)).textSelection(.enabled)
+                .lineSpacing(4).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading))
         case .listItem(let a):
-            return AnyView(HStack(alignment: .top, spacing: 6) { Text("•"); Text(a).font(.system(size: fontSize)) })
+            return AnyView(HStack(alignment: .top, spacing: 6) { Text("•")
+                Text(a).font(.system(size: fontSize)).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading) }
+                .frame(maxWidth: .infinity, alignment: .leading))
         case .image(let u, _):
-            return AnyView(RetryAsyncImage(url: u).frame(maxWidth: .infinity).frame(height: 240)
+            return AnyView(RetryAsyncImage(url: u).frame(maxWidth: .infinity).frame(height: 240).clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 10)).clipped()
                 .onTapGesture { viewer = u })
         case .video(let u):
@@ -258,7 +264,8 @@ struct HtmlContent: View {
             return AnyView(HStack(alignment: .top, spacing: 8) {
                 RoundedRectangle(cornerRadius: 2).fill(Color.red.opacity(0.6)).frame(width: 3)
                 VStack(alignment: .leading, spacing: 8) { ForEach(inner) { blockView($0) } }
-            }.padding(8).background(Color.gray.opacity(0.08), in: RoundedRectangle(cornerRadius: 8)))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(8).background(Color.gray.opacity(0.08), in: RoundedRectangle(cornerRadius: 8)))
         }
     }
 }
@@ -282,7 +289,10 @@ struct PlayerSurface: UIViewRepresentable {
     func updateUIView(_ v: PlayerLayerView, context: Context) { v.playerLayer.player = player }
 }
 
-@MainActor final class PlayerModel: ObservableObject {
+@MainActor final class PlayerModel: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
+    /// 单实例守卫：同一时刻只允许一个播放器在播（点播新视频自动暂停旧的并关其小窗，
+    /// 避免信息流里多个内联播放器叠播/轮流弹 PiP）。
+    private static weak var active: PlayerModel?
     let url: URL
     let player: AVPlayer
     @Published var playing = false
@@ -293,13 +303,24 @@ struct PlayerSurface: UIViewRepresentable {
     @Published var hud: String? = nil
     @Published var seekFlash: String? = nil
     private var timeObs: Any?
+    private var endObs: NSObjectProtocol?
     private var hideTask: Task<Void, Never>?
     var pip: AVPictureInPictureController?
+    private weak var pipLayer: AVPlayerLayer?
     private var posKey: String { "huzaiPos:" + url.absoluteString }
 
     init(url: URL) {
         self.url = url
         player = AVPlayer(url: url)
+        super.init()
+        // 播完即停：不连播下一条、不留小窗（此前无结束处理，PiP 关闭后
+        // 下一个内联播放器因自动 PiP 接着弹小窗，看起来像自动连播）。
+        endObs = NotificationCenter.default.addObserver(
+            forName: AVPlayerItem.didPlayToEndTimeNotification,
+            object: player.currentItem, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.didFinish() }
+        }
+        if UserDefaults.standard.bool(forKey: "videoMutedV1") { player.isMuted = true }
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         let saved = UserDefaults.standard.double(forKey: posKey)
@@ -314,9 +335,34 @@ struct PlayerSurface: UIViewRepresentable {
             }
         }
     }
-    deinit { if let timeObs { player.removeTimeObserver(timeObs) } }
+    deinit {
+        if let timeObs { player.removeTimeObserver(timeObs) }
+        if let endObs { NotificationCenter.default.removeObserver(endObs) }
+    }
+    /// 成为唯一在播实例：暂停上一个并关闭它的小窗。
+    func claimActive() {
+        if let old = Self.active, old !== self { old.stopPlayback() }
+        Self.active = self
+    }
+    func play() {
+        claimActive()
+        player.play(); player.rate = rate; playing = true
+    }
+    /// 离开页面/被新视频顶替：暂停 + 关小窗 + 存进度，绝不自动续播。
+    func stopPlayback() {
+        savePosition()
+        player.pause(); playing = false
+        if pip?.isPictureInPictureActive == true { pip?.stopPictureInPicture() }
+        if Self.active === self { Self.active = nil }
+    }
+    func didFinish() {
+        playing = false; showControls = true
+        savePosition()
+        if pip?.isPictureInPictureActive == true { pip?.stopPictureInPicture() }
+        if Self.active === self { Self.active = nil }
+    }
     func toggle() {
-        if player.rate > 0 { player.pause() } else { player.play(); player.rate = rate }
+        if player.rate > 0 { player.pause(); playing = false } else { play() }
         pokeControls()
     }
     func seek(by delta: Double) {
@@ -340,9 +386,27 @@ struct PlayerSurface: UIViewRepresentable {
         hud = "亮度 \(Int(UIScreen.main.brightness * 100))%"
     }
     func adjustVolume(_ delta: Float) {
-        // 系统音量无公开写 API（豆包表注 MPVolumeView 桥）；此处调 player 音量并 HUD 显示。
-        player.volume = max(0, min(1, player.volume + delta))
-        hud = "音量 \(Int(player.volume * 100))%"
+        // 系统音量经 MPVolumeView 滑杆桥（stage 内隐藏挂载），找不到时退回 player 音量。
+        if let slider = Self.volumeSlider() {
+            slider.value = max(0, min(1, slider.value + delta))
+            hud = "音量 \(Int(slider.value * 100))%"
+        } else {
+            player.volume = max(0, min(1, player.volume + delta))
+            hud = "音量 \(Int(player.volume * 100))%"
+        }
+    }
+    static func volumeSlider() -> UISlider? {
+        func find(_ v: UIView) -> UISlider? {
+            if let s = v as? UISlider, v.superview is MPVolumeView { return s }
+            for sub in v.subviews { if let r = find(sub) { return r } }
+            return nil
+        }
+        for scene in UIApplication.shared.connectedScenes {
+            if let ws = scene as? UIWindowScene {
+                for w in ws.windows { if let r = find(w) { return r } }
+            }
+        }
+        return nil
     }
     func pokeControls() {
         showControls = true; hideTask?.cancel()
@@ -350,13 +414,28 @@ struct PlayerSurface: UIViewRepresentable {
             if !Task.isCancelled && playing { showControls = false } }
     }
     func attachPiP(layer: AVPlayerLayer) {
-        guard pip == nil, AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        // 全屏/内联切换会重建 PlayerSurface：PiP 必须重绑到新层，
+        // 否则控制器绑着已销毁的层，关小窗后状态错乱。PiP 进行中不打断。
+        if pip != nil && pipLayer === layer { return }
+        if pip?.isPictureInPictureActive == true { return }
         pip = AVPictureInPictureController(playerLayer: layer)
-        pip?.canStartPictureInPictureAutomaticallyFromInline = true
+        pipLayer = layer
+        pip?.delegate = self
+        // 关自动 PiP：滚动出屏/进全屏/关全屏都不许自己弹小窗，
+        // 小窗只能由用户点 PiP 按钮手动开启（真机反馈：播放时同时弹小窗、
+        // 关闭后自动弹下一条，根源即此开关 + 多实例无守卫）。
+        pip?.canStartPictureInPictureAutomaticallyFromInline = false
     }
     func startPiP() {
         if pip?.isPictureInPictureActive == true { pip?.stopPictureInPicture() }
-        else { pip?.startPictureInPicture() }
+        else { claimActive(); pip?.startPictureInPicture() }
+    }
+    // PiP 关闭/还原只回到当前内联播放器，不触发任何自动播放下一条。
+    nonisolated func pictureInPictureController(
+        _ controller: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(true)
     }
     func savePosition() { UserDefaults.standard.set(current, forKey: posKey) }
     static func fmt(_ s: Double) -> String {
@@ -372,7 +451,17 @@ struct HuzaiVideoPlayer: View {
     @State var scrubbing: Double? = nil
     init(url: URL) { self.url = url; _model = StateObject(wrappedValue: PlayerModel(url: url)) }
     var body: some View {
-        stage.frame(height: 220).clipShape(RoundedRectangle(cornerRadius: 10))
+        // 同一时刻只渲染一个播放面：全屏时内联处只留占位，
+        // 此前内联+全屏两层 AVPlayerLayer 同时存在，看起来像两个播放器。
+        Group {
+            if fullscreen {
+                Color.black.overlay {
+                    Label("全屏播放中", systemImage: "play.rectangle.fill")
+                        .foregroundStyle(.white.opacity(0.7)).font(.subheadline)
+                }
+            } else { stage }
+        }
+        .frame(height: 220).clipShape(RoundedRectangle(cornerRadius: 10))
             .fullScreenCover(isPresented: $fullscreen) {
                 stage.ignoresSafeArea().statusBarHidden(true)
                     .overlay(alignment: .topLeading) {
@@ -381,11 +470,13 @@ struct HuzaiVideoPlayer: View {
                         }.padding()
                     }
             }
-            .onDisappear { model.savePosition() }
+            // 真正离开页面（非进全屏）才停播关小窗；进全屏时内联占位切换不打断。
+            .onDisappear { if !fullscreen { model.stopPlayback() } }
     }
     var stage: some View {
         ZStack {
             PlayerSurface(player: model.player) { model.attachPiP(layer: $0) }
+            SystemVolumeView().frame(width: 1, height: 1).opacity(0.01)
             Color.clear.contentShape(Rectangle())
                 .onTapGesture { model.showControls ? model.pokeControls() : model.pokeControls() }
                 .onTapGesture(count: 2) { /* 双击由左右热区处理 */ }

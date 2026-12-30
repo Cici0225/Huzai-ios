@@ -64,8 +64,22 @@ enum Parser {
             let tid = str(d,["tid","threadId","id"]); let title = strip(str(d,["title","threadTitle"]))
             guard !tid.isEmpty, title.count>3, tid.allSatisfy({$0.isNumber}), !seen.contains(tid) else { return }
             seen.insert(tid)
-            var img = str(d,["cover","image","img","pic","picture","thumbnail"])
+            // 封面（对照安卓 coverFrom）：cover/poster/videoCover/img 直字段，
+            // pics/picInfos/picList 对象或字符串数组取首图，video.img 视频封面兜底。
+            // 专区页 cover 恒空、聚合页 all-* 才有图（频道已迁移）；只接受 http(s) 真地址。
+            var img = str(d,["cover","poster","videoCover","image","img","pic","picture","thumbnail"])
+            if img.isEmpty {
+                for k in ["pics","picInfos","picList"] {
+                    if let arr = d[k] as? [Any], let first = arr.first {
+                        if let o = first as? [String:Any] { img = str(o,["url","src","img"]) }
+                        else if let u = first as? String { img = u }
+                        if !img.isEmpty { break }
+                    }
+                }
+            }
+            if img.isEmpty, let v = d["video"] as? [String:Any] { img = str(v,["img","cover","poster"]) }
             if img.hasPrefix("//") { img = "https:"+img }
+            if !img.hasPrefix("http") { img = "" }
             // author/topic 是嵌套对象（puname/euid、name），旧版按字符串取恒为空
             let au = d["author"] as? [String:Any] ?? [:]
             let tp = d["topic"] as? [String:Any] ?? [:]
@@ -108,8 +122,9 @@ enum Parser {
         }
         return Array(out.prefix(80))
     }
-    static func replies(_ html: String) -> (title:String, body:String, bodyHtml:String, replies:[ReplyItem]) {
+    static func replies(_ html: String) -> (title:String, body:String, bodyHtml:String, replies:[ReplyItem], authorName:String, authorAvatar:String, meta:String) {
         var title="", body="", bodyHtml=""; var reps:[ReplyItem]=[]; var seen=Set<String>()
+        var authorName="", authorAvatar="", meta=""
         func str(_ d:[String:Any],_ ks:[String])->String{for k in ks{if let v=d[k] as? String,!v.isEmpty{return v};if let v=d[k] as? NSNumber{return v.stringValue}};return ""}
         // 结构化优先（对照安卓 parseThreadDetail）：props.pageProps.detail.{thread,replies.list}
         // 回复点亮=allLightCount、子回复数=replyNum（count 是点亮数不是回复数，安卓实测注释），
@@ -119,6 +134,15 @@ enum Parser {
             let th = detail["thread"] as? [String:Any] ?? [:]
             title = str(th,["title","threadTitle"])
             bodyHtml = str(th,["content","dealContent"]); body = strip(bodyHtml)
+            // 主楼作者行（原版 ThreadDetailHeader.kt MainPost：头像36圆+名13 primary）
+            let au = th["author"] as? [String:Any] ?? [:]
+            authorName = str(au,["puname","username","name"])
+            authorAvatar = str(au,["header","avatar","url"])
+            var metas:[String]=[]
+            let ct = str(th,["createdAtText","createTimeText","timeText"]); if !ct.isEmpty { metas.append(ct) }
+            let loc = str(th,["location","ipLocation"]); if !loc.isEmpty { metas.append("发布于\(loc)") }
+            let read = str(th,["read","readCount","views"]); if !read.isEmpty { metas.append("浏览 \(read)") }
+            meta = metas.joined(separator:" · ")
             let page = Int(str(detail["replies"] as? [String:Any] ?? [:],["current"])) ?? 1
             for o in (detail["replies"] as? [String:Any])?["list"] as? [Any] ?? [] {
                 guard let d = o as? [String:Any] else { continue }
@@ -134,7 +158,7 @@ enum Parser {
                     avatar:str(au,["header"]).isEmpty ? nil : str(au,["header"]),
                     subCount:Int(str(d,["replyNum","subReplyCount"])) ?? 0))
             }
-            if !title.isEmpty || !reps.isEmpty { return (title,body,bodyHtml,reps) }
+            if !title.isEmpty || !reps.isEmpty { return (title,body,bodyHtml,reps,authorName,authorAvatar,meta) }
         }
         func walk(_ o:Any){
             if let d=o as?[String:Any]{
@@ -150,7 +174,7 @@ enum Parser {
             } else if let a=o as?[Any]{a.forEach(walk)}
         }
         if let j=nextData(html){walk(j)}
-        return (title,body,bodyHtml,reps)
+        return (title,body,bodyHtml,reps,authorName,authorAvatar,meta)
     }
     static func strip(_ s:String)->String{
         var t=s.replacingOccurrences(of:"<br[^>]*>",with:"\n",options:.regularExpression)
@@ -163,19 +187,58 @@ enum Parser {
 
 struct RootView: View {
     @StateObject var store = Store()
-    @State var tab = 0
+    @State var tab = Prefs7.startTab
+    @AppStorage("onboardingDoneV1") var onboardingDone = false
+    @AppStorage("colorThemeV1") var colorTheme = "blue"
+    @State var updateInfo: UpdateInfo?
+    init() {
+        // 老用户静默迁移：已有本地数据/登录态则跳过引导
+        let d = UserDefaults.standard
+        if !d.bool(forKey: "onboardingDoneV1"),
+           d.data(forKey: "history") != nil || d.data(forKey: "favorites") != nil
+            || !(d.string(forKey: "cookie") ?? "").isEmpty {
+            d.set(true, forKey: "onboardingDoneV1")
+        }
+    }
     @AppStorage("huzaiDisclaimerAgreed") var agreed = false
     @AppStorage("huzaiAppearance") var appearance = 0
     @State var deepThread: ThreadItem?
     var body: some View {
+        // 原生 Tab 底栏：搜索为系统 search tab（最右），滚动时底栏原生收缩
+        // （tabBarMinimizeBehavior .onScrollDown，iOS 26 原生部件，避免自拼点击错位）。
         TabView(selection:$tab){
-            NavigationStack{ HomePage() }.tabItem{Label("首页",systemImage:"house.fill")}.tag(0)
-            NavigationStack{ ZonesPage() }.tabItem{Label("专区",systemImage:"square.grid.2x2.fill")}.tag(1)
-            NavigationStack{ ScorePage() }.tabItem{Label("评分",systemImage:"star.fill")}.tag(2)
-            NavigationStack{ MinePage() }.tabItem{Label("我的",systemImage:"person.fill")}.tag(3)
-        }.environmentObject(store).tint(.red).huzaiToast()
+            Tab("首页",systemImage:"house.fill",value:0){ NavigationStack{ HomePage() } }
+            Tab("专区",systemImage:"square.grid.2x2.fill",value:1){ NavigationStack{ ZonesPage() } }
+            Tab("评分",systemImage:"star.fill",value:2){ NavigationStack{ ScorePage() } }
+            Tab("我的",systemImage:"person.fill",value:3){ NavigationStack{ MinePage() } }
+                .badge(MsgBadge.total)
+            Tab(value:4,role:.search){ NavigationStack{ SearchPage() } }
+        }.environmentObject(store).tint(Themes.current.color).huzaiToast()
+        .tabViewStyle(.sidebarAdaptable)
+        .tabBarMinimizeBehavior(.onScrollDown)
         .preferredColorScheme(appearance == 1 ? .light : appearance == 2 ? .dark : nil)
         .fullScreenCover(isPresented: .constant(!agreed)) { DisclaimerGate(agreed: $agreed) }
+        .fullScreenCover(isPresented: .constant(agreed && !onboardingDone)) {
+            OnboardingPage(done: $onboardingDone) }
+        .task {
+            CrashLog.install()
+            if onboardingDone == false && agreed && UserDefaults.standard.bool(forKey: "huzaiDisclaimerAgreed") {
+                // 老用户静默迁移：已同意免责声明的存量用户不重复引导（首装同意后由引导完成标记）
+            }
+            updateInfo = await UpdateChecker.check()
+            await MsgBadge.refresh(cookie: store.cookie)
+        }
+        .alert("发现新版", isPresented: Binding(get: { updateInfo != nil },
+                                                 set: { if !$0 { updateInfo = nil } })) {
+            Button("忽略此版本") {
+                if let u = updateInfo {
+                    UserDefaults.standard.set(u.code, forKey: "ignoredUpdateCodeV1") }
+                updateInfo = nil
+            }
+            Button("知道了") { updateInfo = nil }
+        } message: {
+            Text(updateInfo.map { "v\($0.name)\n\($0.changelog)" } ?? "")
+        }
         .sheet(item: $deepThread) { t in NavigationStack { ThreadPage(t: t) }.environmentObject(store) }
         .onOpenURL { url in
             // huzai://thread/<tid> 或 https://bbs.hupu.com/<tid>.html
@@ -213,27 +276,97 @@ struct ThreadRow: View {
 struct HomePage: View {
     @EnvironmentObject var store: Store
     @State var seg = 0
-    let segs = ["热帖","推荐","步行街","NBA","国际足球"]
-    let paths = ["","all-gambia","bxj","nba","soccer"]
+    @State var cache: [Int:[ThreadItem]] = [:]
+    @State var loadingSeg: Set<Int> = []
+    var channels: [ChannelItem] {
+        (Prefs7.hideHot && !Prefs7.homeChannels.isEmpty ? [] : [ChannelItem(name: "热帖", path: "")])
+        + Prefs7.homeChannels
+    }
+    var segs: [String] { channels.map(\.name) }
     var body: some View {
         VStack(spacing:0){
             ChipRow(titles:segs,selection:$seg)
-                .onChange(of:seg){_,v in Task{await store.loadFeed(path:paths[v])}}
-            List(PrefsFilter.apply(store.threads)){ t in
-                NavigationLink{ ThreadPage(t:t) } label:{ ThreadRow(t:t) }
-            }.listStyle(.plain)
-            .overlay{ if store.loading && store.threads.isEmpty { SkeletonRows() } else if store.loading { ProgressView() } else if store.threads.isEmpty { ContentUnavailableView("暂无帖子",systemImage:"tray",description:Text("下拉刷新")) } }
-            .refreshable{ await store.loadFeed(path:paths[seg]) }
+            // 原生分页 TabView：横滑跟手、回弹、相邻页预渲染（二级频道切换）
+            TabView(selection:$seg){
+                ForEach(channels.indices, id:\.self){ i in
+                    List(PrefsFilter.apply(cache[i] ?? [])){ t in
+                        NavigationLink{ ThreadPage(t:t) } label:{ ThreadRow(t:t) }
+                    }.listStyle(.plain)
+                    .overlay{ if loadingSeg.contains(i) && (cache[i] ?? []).isEmpty { SkeletonRows() }
+                              else if (cache[i] ?? []).isEmpty && !loadingSeg.contains(i) {
+                                  ContentUnavailableView("暂无帖子",systemImage:"tray",description:Text("下拉刷新")) } }
+                    .refreshable{ await loadSeg(i, force:true) }
+                    .tag(i)
+                }
+            }.tabViewStyle(.page(indexDisplayMode:.never))
+            .onChange(of:seg){_,v in Task{await loadSeg(v)}}
         }
-        .navigationTitle("虎仔").toolbar{ToolbarItem(placement:.topBarTrailing){NavigationLink{SearchPage()}label:{Image(systemName:"magnifyingglass")}}} .task{ if store.threads.isEmpty { await store.loadFeed(path:"") } }
+        .navigationTitle("虎仔")
+        .toolbar{ToolbarItem(placement:.topBarTrailing){
+            NavigationLink{ CustomSettingsPage() }label:{Image(systemName:"slider.horizontal.3")}}}
+        .task{ await loadSeg(seg) }
+    }
+    func loadSeg(_ v: Int, force: Bool = false) async {
+        guard channels.indices.contains(v) else { return }
+        if !force, let c = cache[v], !c.isEmpty { store.threads = c; return }
+        loadingSeg.insert(v); defer { loadingSeg.remove(v) }
+        if channels[v].path.hasPrefix("league:") {
+            let name = channels[v].name
+            var merged: [ThreadItem] = []; var seen = Set<String>()
+            let teamZones: [String:[String]] = [
+                "英超":["mancity","arsenal","liverpool","manutd","chelsea","tottenham"],
+                "西甲":["realmadrid","barcelona","atletico"],
+                "德甲":["bayern","dortmund"], "意甲":["inter","milan","juventus"],
+                "法甲":["psg"], "欧冠":["mancity","realmadrid","barcelona","bayern","psg"]]
+            for p in ["all-soccer", "all-gambia"] + (teamZones[name] ?? []) {
+                if let h = await store.fetch("https://bbs.hupu.com/\(p)") {
+                    for t in Parser.threads(h) where !seen.contains(t.id)
+                        && (t.title.contains(name) || t.zone.contains(name)
+                            || (teamZones[name] ?? []).contains(p)) {
+                        seen.insert(t.id); merged.append(t)
+                    }
+                }
+            }
+            cache[v] = merged; store.threads = merged
+            return
+        }
+        if channels[v].path.isEmpty {
+            var merged: [ThreadItem] = []; var seen = Set<String>()
+            for b in Prefs7.hotBoards.shuffled() {
+                let url = b.path.isEmpty ? "https://bbs.hupu.com/" : "https://bbs.hupu.com/\(b.path)"
+                if let h = await store.fetch(url) {
+                    for t in Parser.threads(h) where !seen.contains(t.id) {
+                        seen.insert(t.id); merged.append(t)
+                    }
+                }
+                if merged.count >= 80 { break }
+            }
+            if !merged.isEmpty { cache[v] = Array(merged.shuffled().prefix(80)); store.threads = cache[v]! }
+        } else {
+            await store.loadFeed(path: channels[v].path)
+            cache[v] = store.threads
+        }
     }
 }
 
 struct ZonesPage: View { var body: some View { FullZonesPage() } }
 struct ZoneFeed: View {
     let z: Zone; @EnvironmentObject var store: Store; @State var items:[ThreadItem]=[]; @State var loading=false
+    @State var sortTitle = Prefs7.zoneSort
+    var shown: [ThreadItem] {
+        switch sortTitle {
+        case "最新发布": return items.sorted { $0.id > $1.id }
+        case "24小时榜": return items.sorted { $0.lights > $1.lights }
+        default: return items
+        }
+    }
     var body: some View {
-        List(items){ t in NavigationLink{ThreadPage(t:t)}label:{ThreadRow(t:t)} }.listStyle(.plain)
+        VStack(spacing:0){
+            Picker("排序",selection:$sortTitle){
+                Text("最新回复").tag("最新回复");Text("最新发布").tag("最新发布");Text("24小时榜").tag("24小时榜")
+            }.pickerStyle(.segmented).padding(.horizontal).padding(.vertical,6)
+        List(shown){ t in NavigationLink{ThreadPage(t:t)}label:{ThreadRow(t:t)} }.listStyle(.plain)
+        }
             .overlay{ if loading{ProgressView()} }
             .navigationTitle(z.name).refreshable{ await load() }.task{ await load() }
     }
@@ -244,46 +377,170 @@ struct ThreadPage: View {
     let t: ThreadItem; @EnvironmentObject var store: Store
     @State var title=""; @State var bodyText=""; @State var bodyHtml=""; @State var reps:[ReplyItem]=[]; @State var loading=true
     @State var comment=""; @State var sort=0; @State var onlyOP=false; @State var msg=""; @State var fav=false; @State var showImage=false
-    var shown:[ReplyItem]{ var r=reps; if onlyOP{r=r.filter{$0.author==t.author}}; if sort==1{r=r.reversed()}; if sort==2{r=r.sorted{$0.lights>$1.lights}}; return r }
+    @State var page=1; @State var totalPages=1; @State var jumpText=""; @State var myEuid=""
+    @State var confirmDelete=false; @Environment(\.dismiss) var dismiss
+    @State var floorReply: ReplyItem?  // 楼中楼半屏 sheet（原版逐层下钻）
+    @State var authorName=""; @State var authorAvatar=""; @State var metaLine=""
+    // 底部常驻操作栏（对照安卓 ThreadActionBar）：写评论/评论数/推荐数/收藏/分享。
+    // 计数先用列表页带来的 replies/lights，详情加载后以 detail 数据校正（见 loadPage）。
+    @State var showCommentBar=false; @State var recommended=false
+    @State var replyTotal: Int; @State var baseLights: Int
+    init(t: ThreadItem) {
+        self.t = t
+        _replyTotal = State(initialValue: t.replies)
+        _baseLights = State(initialValue: t.lights)
+    }
+    var shown:[ReplyItem]{ var r=reps.filter{ !Prefs7.isBlacklisted(name:$0.author) }
+        let kw=Prefs7.commentKeywords
+        if !kw.isEmpty { r=r.filter{ rep in !kw.contains{ Parser.strip(rep.content).localizedCaseInsensitiveContains($0) } } }
+        if onlyOP{r=r.filter{$0.author==t.author}}; if sort==1{r=r.reversed()}; if sort==2{r=r.sorted{$0.lights>$1.lights}}; return r }
+    var isMine: Bool { !myEuid.isEmpty && myEuid == t.euid }
     var body: some View {
+        ScrollViewReader { proxy in
         List{
             Section{
-                Text(title.isEmpty ? t.title : title).font(.headline)
-                if !t.author.isEmpty{ NavigationLink{UserPage(euid:t.euid,name:t.author)}label:{Label(t.author,systemImage:"person.circle")} }
+                // 原版 MainPost：作者行（头像36圆+名13 primary蓝）→标题17粗→正文→元信息
+                let an = authorName.isEmpty ? t.author : authorName
+                if !an.isEmpty{
+                    NavigationLink{UserPage(euid:t.euid,name:an)}label:{
+                        HStack(spacing:8){
+                            if let u=URL(string:authorAvatar), !authorAvatar.isEmpty{
+                                RetryAsyncImage(url:u).frame(width:36,height:36)
+                                    .clipShape(Circle()).clipped()
+                            }
+                            Text(an).font(.system(size:13,weight:.medium))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                }
+                Text(title.isEmpty ? t.title : title)
+                    .font(.system(size:17,weight:.bold)).lineSpacing(4)
                 if let img=t.image, let u=URL(string:img){ RetryAsyncImage(url:u).frame(height:220).clipShape(RoundedRectangle(cornerRadius:10)).clipped()
                     .onTapGesture{showImage=true}.fullScreenCover(isPresented:$showImage){ImageViewer(urls:[u],index:0)} }
-                if !bodyHtml.isEmpty{HtmlContent(html:bodyHtml)} else if !bodyText.isEmpty{Text(bodyText)}
-                HStack{
-                    Button("推荐"){Task{msg=await act("recommend")}}
-                    Button(fav ? "已收藏" : "收藏"){ fav=LocalStore.toggleFavorite(t); ToastCenter.shared.show(fav ? "已收藏（本地）" : "已取消收藏"); Task{msg=await act("favorite")}}
-                    ShareLink(item:URL(string:"https://bbs.hupu.com/\(t.id).html")!){Label("分享",systemImage:"square.and.arrow.up")}
-                }.buttonStyle(.bordered)
+                if !bodyHtml.isEmpty{HtmlContent(html:bodyHtml); AttachmentRow(html:bodyHtml)}
+                else if !bodyText.isEmpty{Text(bodyText)}
+                if let vid = VoteApi.voteId(from: bodyHtml) { VoteView(voteId: vid) }
+                if !metaLine.isEmpty{ Text(metaLine).font(.system(size:12)).foregroundStyle(.secondary) }
+                // 推荐/收藏/分享已收进底部常驻操作栏（安卓同款：主楼底部按钮滚到评论区后不可达）
                 if !msg.isEmpty{Text(msg).font(.caption).foregroundStyle(.secondary)}
+                if isMine {
+                    HStack{
+                        NavigationLink{EditThreadPage(tid:t.id)}label:{Label("编辑",systemImage:"pencil")}
+                        Button("删除",role:.destructive){confirmDelete=true}
+                    }.buttonStyle(.bordered)
+                }
             }
             Section{
-                Picker("排序",selection:$sort){Text("默认").tag(0);Text("最新").tag(1);Text("最热").tag(2)}.pickerStyle(.segmented)
-                Toggle("只看楼主",isOn:$onlyOP)
+                // 原版：排序点击循环、只看楼主分段控件（ThreadDetailPage.kt:335-339）
+                HStack{
+                    Button{ sort = (sort + 1) % 3 } label:{
+                        Label(["默认","最新","最热"][sort], systemImage:"arrow.up.arrow.down") }
+                    Spacer()
+                    Picker("",selection:$onlyOP){Text("全部").tag(false);Text("只看楼主").tag(true)}
+                        .pickerStyle(.segmented).frame(width:180)
+                }.id("huzaiComments")
+                HStack{
+                    Text("第 \(page)/\(totalPages) 页").font(.caption)
+                    Button("上一页"){Task{await loadPage(page-1)}}.disabled(page<=1)
+                    Button("下一页"){Task{await loadPage(page+1)}}.disabled(page>=totalPages)
+                    TextField("跳页",text:$jumpText).keyboardType(.numberPad).frame(width:60)
+                    Button("跳转"){ if let n=Int(jumpText){Task{await loadPage(min(max(1,n),totalPages))}} }
+                }.font(.caption)
             }
             ForEach(shown){ r in
                 VStack(alignment:.leading,spacing:6){
                     HStack{Text(r.author).bold();Spacer();Text("\(r.floor)楼").foregroundStyle(.secondary)
                         Button{Task{msg=await light(r)}}label:{Label("\(r.lights)",systemImage:"hand.thumbsup")}}
                     HtmlContent(html:r.content)
-                    NavigationLink{ FloorPage(tid:t.id,parent:r) } label:{
+                    Button{ floorReply = r } label:{
                         Label(r.subCount>0 ? "楼中楼 \(r.subCount)" : "楼中楼",systemImage:"bubble.left.and.bubble.right").font(.caption) }
                 }.padding(.vertical,2)
             }
             if loading{ProgressView()}
-        }.navigationTitle("帖子详情").navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge:.bottom){
-            VStack(spacing:6){ EmojiBar(text:$comment)
-            HStack{ TextField(store.loggedIn ? "发评论…" : "登录后发评论",text:$comment).textFieldStyle(.roundedBorder)
-                Button("发送"){Task{await send()}}.disabled(!store.loggedIn || comment.isEmpty) } }
-            .padding(8).huzaiGlass(interactive:false).padding(.horizontal,8).padding(.bottom,4)
         }
-        .task{ sort=UserDefaults.standard.integer(forKey:"huzaiDefaultSort"); LocalStore.recordHistory(t); fav=LocalStore.isFavorite(t.id); await load() }
+        .navigationTitle("帖子详情").navigationBarTitleDisplayMode(.inline)
+        // 详情页隐藏 tab bar，底部只留操作栏/评论栏，二者同占 safeAreaInset 互斥替换、不重叠
+        .toolbar(.hidden, for: .tabBar)
+        .safeAreaInset(edge:.bottom){
+            if showCommentBar {
+                VStack(spacing:2){
+                    HStack{ Spacer()
+                        Button{ withAnimation(.spring(response:0.35,dampingFraction:0.85)){showCommentBar=false} }
+                        label:{ Label("收起",systemImage:"chevron.down").font(.caption) }
+                    }.padding(.horizontal,16)
+                    CommentBar(text:$comment, placeholder: store.loggedIn ? "发评论…" : "登录后发评论",
+                               enabled: store.loggedIn) { Task{await send()} }
+                }.transition(.move(edge:.bottom).combined(with:.opacity))
+            } else {
+                ThreadActionBar(replyCount: replyTotal,
+                                recommendCount: baseLights + (recommended ? 1 : 0),
+                                isRecommended: recommended, isCollected: fav,
+                                shareURL: URL(string:"https://bbs.hupu.com/\(t.id).html")!,
+                                shareTitle: title.isEmpty ? t.title : title,
+                                onWrite: {
+                                    if store.loggedIn {
+                                        withAnimation(.spring(response:0.35,dampingFraction:0.85)){showCommentBar=true}
+                                    } else { ToastCenter.shared.show("请先在「我的」页登录") }
+                                },
+                                onJumpComments: {
+                                    withAnimation { proxy.scrollTo("huzaiComments", anchor:.top) }
+                                },
+                                onRecommend: { Task{await toggleRecommend()} },
+                                onCollect: { toggleCollect() })
+                .transition(.move(edge:.bottom).combined(with:.opacity))
+            }
+        }
+        .task{ sort=UserDefaults.standard.integer(forKey:"huzaiDefaultSort"); LocalStore.recordHistory(t); fav=LocalStore.isFavorite(t.id); await load()
+            let o=await Api.spaceGet("getReddot",cookie:store.cookie); myEuid=J.str(J.dict(o["data"]),"euid") }
+        .sheet(item:$floorReply){ r in
+            NavigationStack{ FloorPage(tid:t.id,parent:r) }
+                .presentationDetents([.medium,.large])
+        }
+        .confirmationDialog("删除这篇帖子？",isPresented:$confirmDelete){
+            Button("删除",role:.destructive){Task{await deleteThread()}}
+        }
+        }
     }
-    func load() async { loading=true; if let h=await store.fetch("https://bbs.hupu.com/\(t.id).html"){let r=Parser.replies(h);title=r.title;bodyText=r.body;bodyHtml=r.bodyHtml;reps=r.replies}; loading=false }
+    func load() async { await loadPage(1) }
+    func loadPage(_ n:Int) async {
+        loading=true; defer{loading=false}
+        let url = n<=1 ? "https://bbs.hupu.com/\(t.id).html" : "https://bbs.hupu.com/\(t.id)-\(n).html"
+        if let h=await store.fetch(url){
+            let r=Parser.replies(h);title=r.title;bodyText=r.body;bodyHtml=r.bodyHtml;reps=r.replies;page=n
+            authorName=r.authorName;authorAvatar=r.authorAvatar;metaLine=r.meta
+            if let root=Parser.nextData(h) as? [String:Any],
+               let detail=((root["props"] as? [String:Any])?["pageProps"] as? [String:Any])?["detail"] as? [String:Any] {
+                let rp=J.dict(detail["replies"])
+                let total=max(J.int(rp,"total"),J.int(rp,"totalCount"))
+                if total>0 { totalPages=max(1,(total+19)/20); replyTotal=total }
+                // 操作栏推荐数以详情 thread.recommend 为准（安卓 threadFrom 同口径）；
+                // 已乐观 +1 时不回退，避免校正把本地推荐态冲掉
+                let th=J.dict(detail["thread"])
+                let rec=max(J.int(th,"recommend"),J.int(th,"lights"))
+                if rec>0 && !recommended { baseLights=rec }
+            }
+        }
+    }
+    func deleteThread() async {
+        let o=await Api.bbsPost("delete/threads/\(t.id)",[:],cookie:store.cookie)
+        if let e=Api.err(o){msg=e}else{msg="已删除";dismiss()}
+    }
+    // 操作栏推荐：乐观切换（计数 +1/回退、填充图标+主题色），失败回滚（对照安卓 onRecommend）。
+    // 现有接口只有 recommend 提交、无取消推荐端点实测，取消仅本地回退（未验证，见报告）。
+    func toggleRecommend() async {
+        guard store.loggedIn else { ToastCenter.shared.show("请先在「我的」页登录"); return }
+        let on = !recommended; recommended = on
+        let r = await act("recommend"); msg = r
+        if r == "操作失败" || r == "请先登录" { recommended = !on; ToastCenter.shared.show("操作失败") }
+        else { ToastCenter.shared.show(on ? "已推荐" : "已取消推荐") }
+    }
+    // 操作栏收藏：沿用现有 LocalStore 本地收藏 + 服务端 favorite/add；
+    // 取消收藏只删本地、不再调 add（旧主楼按钮取消时也会调 add，会把服务端重新收藏）。
+    func toggleCollect() {
+        fav = LocalStore.toggleFavorite(t)
+        ToastCenter.shared.show(fav ? "已收藏（本地）" : "已取消收藏")
+        if fav { Task { msg = await act("favorite") } }
+    }
     func act(_ kind:String) async -> String {
         guard store.loggedIn else { return "请先登录" }
         let url = kind=="recommend" ? "https://bbs.hupu.com/pcmapi/pc/bbs/v1/thread/recommend" : "https://bbs.hupu.com/pcmapi/pc/space/v1/favorite/add"
@@ -297,7 +554,61 @@ struct ThreadPage: View {
     }
     func send() async {
         let x = await store.fetch("https://bbs.hupu.com/pcmapi/pc/bbs/v1/reply/create", post:"{\"tid\":\"\(t.id)\",\"content\":\"\(comment)\"}")
-        msg = x==nil ? "发送失败" : "已发送"; if x != nil { comment=""; await load() }
+        msg = x==nil ? "发送失败" : "已发送"
+        if x != nil { comment=""; showCommentBar=false; await load() }
+    }
+}
+
+/// 帖子详情常驻操作栏（对照安卓 ThreadActionBar.kt + screenshots/thread.jpg）：
+///   ✏️ 写评论（占满剩余宽）   💬 评论数   👍 推荐数   ☆ 收藏/已收藏   ⤴ 分享
+/// 高 54、圆角胶囊毛玻璃；右侧四项各 46 宽，图标 21 + 9pt 小字（计数或文案），
+/// 收藏不显示计数（虎扑不返回收藏数）；推荐/收藏选中态填充图标 + 主题色。
+/// 写评论点击由调用方展开 CommentBar（本栏与评论栏互斥替换）；评论数点击跳评论区。
+struct ThreadActionBar: View {
+    let replyCount: Int; let recommendCount: Int
+    let isRecommended: Bool; let isCollected: Bool
+    let shareURL: URL; let shareTitle: String
+    let onWrite: () -> Void; let onJumpComments: () -> Void
+    let onRecommend: () -> Void; let onCollect: () -> Void
+    var body: some View {
+        HStack(spacing: 2) {
+            Button(action: onWrite) {
+                HStack(spacing: 8) {
+                    Image(systemName: "pencil").font(.system(size: 15))
+                    Text("写评论").font(.system(size: 15))
+                    Spacer(minLength: 0)
+                }.padding(.horizontal, 14).frame(height: 40)
+                .background(Color.white.opacity(0.35), in: Capsule())
+                .contentShape(Capsule())
+            }.buttonStyle(.plain)
+            item(icon: "bubble.right", caption: huzaiFormatCount(Int64(replyCount)),
+                 active: false, action: onJumpComments)
+            item(icon: isRecommended ? "hand.thumbsup.fill" : "hand.thumbsup",
+                 caption: huzaiFormatCount(Int64(recommendCount)),
+                 active: isRecommended, action: onRecommend)
+            item(icon: isCollected ? "star.fill" : "star",
+                 caption: isCollected ? "已收藏" : "收藏",
+                 active: isCollected, action: onCollect)
+            ShareLink(item: shareURL, subject: Text(shareTitle), message: Text(shareTitle)) {
+                itemLabel(icon: "square.and.arrow.up", caption: "分享", active: false)
+            }.buttonStyle(.plain)
+        }
+        .padding(.horizontal, 6).frame(height: 54)
+        .huzaiGlass(interactive: false)
+        .padding(.horizontal, 8).padding(.bottom, 4)
+    }
+    func item(icon: String, caption: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) { itemLabel(icon: icon, caption: caption, active: active) }
+            .buttonStyle(.plain)
+    }
+    func itemLabel(icon: String, caption: String, active: Bool) -> some View {
+        VStack(spacing: 1) {
+            Image(systemName: icon).font(.system(size: 19))
+                .frame(width: 25, height: 25)
+            Text(caption).font(.system(size: 9)).lineLimit(1)
+        }
+        .foregroundStyle(active ? Themes.current.color : Color.primary.opacity(0.82))
+        .frame(width: 46, height: 46).contentShape(Rectangle())
     }
 }
 
@@ -317,9 +628,12 @@ struct MinePage: View {
                 NavigationLink{SearchPage()}label:{Label("搜索",systemImage:"magnifyingglass")}
                 NavigationLink{SavedListPage(title:"浏览记录",key:"history")}label:{Label("浏览记录",systemImage:"clock.fill")}
                 NavigationLink{SavedListPage(title:"我的收藏",key:"favorites")}label:{Label("我的收藏",systemImage:"star.fill")}
-                NavigationLink{MessagesPage()}label:{Label("私信",systemImage:"envelope.fill")}
+                NavigationLink{MessageCenterPage()}label:{Label("消息中心",systemImage:"envelope.fill")}
                 NavigationLink{UserPage(euid:"",name:"我")}label:{Label("我的主页",systemImage:"person.text.rectangle")}
-                NavigationLink{NewPostPage()}label:{Label("发帖",systemImage:"square.and.pencil")}
+                NavigationLink{NewPostFullPage()}label:{Label("发帖",systemImage:"square.and.pencil")}
+                NavigationLink{FootballDataPage()}label:{Label("足球数据",systemImage:"soccerball")}
+                NavigationLink{NbaStatsPage()}label:{Label("NBA数据",systemImage:"sportscourt.fill")}
+                NavigationLink{CommonScorePage()}label:{Label("虎扑评分",systemImage:"star.circle.fill")}
                 NavigationLink{RankPage()}label:{Label("榜单",systemImage:"list.number")}
                 NavigationLink{SettingsPage()}label:{Label("设置",systemImage:"gearshape.fill")}
             }
@@ -331,10 +645,29 @@ struct MinePage: View {
     }
 }
 struct AboutPage: View { var body: some View {
-    List{ Text("虎仔 iOS 非官方虎扑客户端"); Text("基于 Kanezikiiu/Huzai，GPL-3.0 开源"); Text("数据来自虎扑公开网页与接口，版权归虎扑及其用户"); Text("禁止商业用途") }
-    .navigationTitle("关于") } }
+    List{
+        Section{
+            Text("虎仔").font(.title2.bold())
+            Text("虎扑网页版第三方客户端 · v1.18.0 (20)").foregroundStyle(.secondary)
+            HStack{ UpdateCheckRow() }
+        }
+        Section{
+            Link(destination:URL(string:"https://github.com/Kanezikiiu/Huzai")!){
+                Label("开发人员 / 开源仓库",systemImage:"chevron.left.forwardslash.chevron.right")}
+            NavigationLink{AboutSubPage(title:"用户隐私与协议",paragraphs:AboutTexts.privacy)}label:{
+                Label("用户隐私与协议",systemImage:"hand.raised")}
+            NavigationLink{AboutSubPage(title:"开源许可",paragraphs:AboutTexts.license)}label:{
+                Label("开源许可",systemImage:"doc.text")}
+            NavigationLink{AboutSubPage(title:"免责声明",paragraphs:AboutTexts.disclaimer)}label:{
+                Label("免责声明",systemImage:"exclamationmark.shield")}
+            Link(destination:URL(string:"https://t.me/Huzaiiiii")!){
+                Label("Telegram t.me/Huzaiiiii",systemImage:"paperplane")}
+            NavigationLink{CrashLogPage()}label:{Label("崩溃日志",systemImage:"ladybug")}
+        }
+    }.navigationTitle("关于") } }
 
-struct MessagesPage: View {
+struct MessagesPage: View { var body: some View { MessageCenterPage() } }
+struct MessagesPageOld: View {
     @EnvironmentObject var store: Store; @State var items:[MsgItem]=[]; @State var loading=true
     var body: some View {
         List(items){m in NavigationLink{PmThreadPage(title:m.title)}label:{VStack(alignment:.leading){Text(m.title).bold();Text(m.preview).foregroundStyle(.secondary).lineLimit(2)}}}
@@ -348,6 +681,10 @@ struct MessagesPage: View {
 }
 
 struct UserPage: View {
+    let euid:String; let name:String
+    var body: some View { UserProfileFullPage(euidIn:euid,nameIn:name) }
+}
+struct UserPageOld: View {
     let euid:String; let name:String; @EnvironmentObject var store: Store
     @State var items:[ThreadItem]=[]; @State var loading=true; @State var followed=false; @State var msg=""
     var body: some View {

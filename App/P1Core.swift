@@ -116,21 +116,67 @@ struct SkeletonRows: View {
     }
 }
 
+/// 顶栏频道：横滑玻璃胶囊跟手动画（用户 2026-12-30 批准渲染图方案）。
+/// 原生 ScrollView 横滑 + matchedGeometryEffect 指示器在频道间滑动；
+/// 拖拽胶囊本身时指示器跟手偏移、松手吸附最近频道（横向滑动跟手）。
 struct ChipRow: View {
     let titles: [String]; @Binding var selection: Int
+    @Namespace var ns
+    @State var dragX: CGFloat = 0
+    @State var centers: [Int: CGFloat] = [:]
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(titles.indices, id: \.self) { i in
-                        Button(titles[i]) { withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { selection = i } }
+                        Text(titles[i])
                             .font(.subheadline.weight(selection == i ? .semibold : .regular))
-                            .padding(.horizontal, 14).padding(.vertical, 7)
-                            .background(selection == i ? Color.red.opacity(0.15) : Color.gray.opacity(0.12), in: Capsule())
-                            .foregroundStyle(selection == i ? Color.red : Color.primary).id(i)
+                            .foregroundStyle(selection == i ? Color.red : Color.primary)
+                            .padding(.horizontal, 16).padding(.vertical, 8)
+                            .background {
+                                if selection == i {
+                                    Capsule().fill(Color.red.opacity(0.14))
+                                        .glassEffect(.regular.interactive(), in: .capsule)
+                                        .matchedGeometryEffect(id: "chipCapsule", in: ns)
+                                        .offset(x: dragX)
+                                } else {
+                                    Capsule().fill(Color.gray.opacity(0.10))
+                                }
+                            }
+                            .contentShape(Capsule())
+                            .background(GeometryReader { g in
+                                Color.clear.onAppear { centers[i] = g.frame(in: .named("chipRow")).midX }
+                                    .onChange(of: g.frame(in: .named("chipRow")).midX) { _, v in centers[i] = v }
+                            })
+                            .onTapGesture {
+                                withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) { selection = i }
+                            }
+                            .id(i)
                     }
                 }.padding(.horizontal).padding(.vertical, 8)
-            }.onChange(of: selection) { _, v in withAnimation { proxy.scrollTo(v, anchor: .center) } }
+                .coordinateSpace(name: "chipRow")
+                // 拖拽胶囊跟手：仅当横向位移占优时接管，避免与横滑滚动打架太久——
+                // 用 simultaneousGesture 并在松手吸附；滚动仍可进行。
+                .simultaneousGesture(DragGesture(minimumDistance: 24)
+                    .onChanged { v in
+                        if abs(v.translation.width) > abs(v.translation.height) * 1.5 {
+                            dragX = v.translation.width * 0.55
+                        }
+                    }
+                    .onEnded { v in
+                        let target = (centers[selection] ?? 0) + v.translation.width * 0.55
+                        let nearest = centers.min { abs($0.value - target) < abs($1.value - target) }?.key
+                        withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
+                            dragX = 0
+                            if let nearest, titles.indices.contains(nearest) { selection = nearest }
+                        }
+                    })
+            }
+            .onChange(of: selection) { _, v in
+                withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
+                    proxy.scrollTo(v, anchor: .center)
+                }
+            }
         }
     }
 }
@@ -211,5 +257,115 @@ struct DisclaimerGate: View {
                 .buttonStyle(.borderedProminent).disabled(!reachedBottom).padding(.bottom, 24)
             if !reachedBottom { Text("请滚动到底部").font(.caption).foregroundStyle(.secondary) }
         }.interactiveDismissDisabled(true)
+    }
+}
+
+/// 人数格式化（对照安卓 formatCount）：117494 → 11.7万
+func huzaiFormatCount(_ n: Int64) -> String {
+    n >= 10000 ? String(format: "%.1f万", Double(n) / 10000) : "\(n)"
+}
+
+/// 评分页赛程卡「最高分球员预览」（对照安卓 ScorePageWidgets.PlayerScoreCard
+/// + screenshots/score_schedule.jpg 灰底圆角卡：头像/名字/人数评分/大分/「神评」）。
+/// 安卓数据是赛程接口内嵌 scoreItemInfo；iOS 的 MatchItem（P4）无该字段，
+/// 按任务口径改为拉该场评分树（getCurAndSubNodeByBizKey，参数 match.bizType/bizNo，
+/// 足球 bizNo 为空时先 queryMatchDetailScoreUrl 解析，同 P4 MatchDetailPage.load），
+/// 跨全部对局取 scoreAvg 最高者（同分取评分人数多者）。无评分/未开赛（bizType 空）
+/// 不渲染、不发请求。结果静态缓存，列表滚动复用不重拉。
+/// P4 侧接入（matchRow 的 VStack 末尾一行）：
+///     MatchTopPlayerPreview(match: m)
+struct MatchTopPlayerPreview: View {
+    let match: MatchItem
+    @State var player: ScorePlayer?
+    @MainActor static var cache: [String: ScorePlayer] = [:]
+    @MainActor static var done: Set<String> = []
+    var cacheKey: String { "\(match.bizType)|\(match.bizNo)|\(match.id)" }
+    var body: some View {
+        Group {
+            if let p = player { card(p) }
+        }
+        .task(id: cacheKey) { await load() }
+    }
+    func card(_ p: ScorePlayer) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                if let u = URL(string: p.image), !p.image.isEmpty {
+                    RetryAsyncImage(url: u).frame(width: 36, height: 36)
+                        .clipShape(Circle()).clipped()
+                } else {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.system(size: 36)).foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(p.name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                    Text(p.count > 0 ? "\(huzaiFormatCount(p.count))人评分" : match.scoreCount)
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Text(p.scoreAvg).font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(Self.scoreColor(p.scoreAvg))
+            }
+            if !p.hot.isEmpty {
+                Text("「\(p.hot)」").font(.system(size: 13)).foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.gray.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+    }
+    /// 分数配色（对照安卓 scoreColor）：>=7 绿 / 5–6.9 橙 / <5 红
+    static func scoreColor(_ s: String) -> Color {
+        guard let v = Double(s) else { return .primary }
+        if v >= 7 { return Color(red: 0x30 / 255, green: 0xA4 / 255, blue: 0x6C / 255) }
+        if v >= 5 { return Color(red: 0xF5 / 255, green: 0xA5 / 255, blue: 0x24 / 255) }
+        return Color(red: 0xE5 / 255, green: 0x48 / 255, blue: 0x4D / 255)
+    }
+    @MainActor func load() async {
+        if let hit = Self.cache[cacheKey] { player = hit; return }
+        if Self.done.contains(cacheKey) { return }
+        guard !match.bizType.isEmpty else { return }
+        var bizNo = match.bizNo
+        if bizNo.isEmpty && match.bizType == "football_match" {
+            if let r = await fetchRaw(
+                "https://football-api.hupu.com/3/8.0.73/match/queryMatchDetailScoreUrl?matchId=\(match.id)",
+                referer: "https://m.hupu.com/soccer/schedule"),
+               let m = r.range(of: "outBizNo=") {
+                bizNo = String(r[m.upperBound...].prefix { $0.isNumber })
+            }
+        }
+        guard !bizNo.isEmpty else { Self.done.insert(cacheKey); return }
+        // 评分树分页聚合（pageSize=50；预览卡限 3 页防列表内请求爆炸，
+        // 扁平大名单第 4 页后若有更高分会漏，见报告未验证项）
+        var page = 1, merged: [String: Any]? = nil
+        while page <= 3 {
+            guard let j = await fetchRaw(
+                "https://games.mobileapi.hupu.com/1/8.0.99/bplcommentapi/bpl/score_tree/getCurAndSubNodeByBizKey?outBizType=\(match.bizType)&outBizNo=\(bizNo)&relation=CHILD&page=\(page)&pageSize=50",
+                referer: "https://bbs.hupu.com/") else { break }
+            let root = J.parse(j)
+            let pr = J.dict(J.dict(root["data"])["pageResult"])
+            let items = J.arr(pr["data"]); let totalCount = J.long(pr, "totalCount")
+            if merged == nil { merged = root }
+            else {
+                var m = merged!
+                var data = J.dict(m["data"]); var mpr = J.dict(data["pageResult"])
+                mpr["data"] = J.arr(mpr["data"]) + items; data["pageResult"] = mpr; m["data"] = data
+                merged = m
+            }
+            let have = J.arr(J.dict(J.dict(merged!["data"])["pageResult"])["data"]).count
+            if items.isEmpty || Int64(have) >= totalCount { break }
+            page += 1
+        }
+        Self.done.insert(cacheKey)
+        guard let merged,
+              let data = try? JSONSerialization.data(withJSONObject: merged),
+              let tree = MatchParser.scoreTree(String(data: data, encoding: .utf8) ?? "")
+        else { return }
+        let top = tree.rounds.flatMap(\.players)
+            .filter { Double($0.scoreAvg) != nil }
+            .max { a, b in
+                let (sa, sb) = (Double(a.scoreAvg) ?? 0, Double(b.scoreAvg) ?? 0)
+                return sa != sb ? sa < sb : a.count < b.count
+            }
+        if let top { Self.cache[cacheKey] = top; player = top }
     }
 }

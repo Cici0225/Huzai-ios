@@ -42,6 +42,14 @@ struct SettingsPage: View {
                 HStack { Text("阅读字号"); LiquidSlider(value: $fontSize, range: 12...22); Text("\(Int(fontSize))") }
                 Toggle("无图模式（列表不加载封面）", isOn: $hideImages)
             }
+            Section("自定义与默认") {
+                NavigationLink { CustomSettingsPage() } label: { Label("自定义事项", systemImage: "slider.horizontal.3") }
+                NavigationLink { DefaultSettingsPage() } label: { Label("默认事项", systemImage: "checkmark.circle") }
+                NavigationLink { ThemeSettingsPage() } label: { Label("主题", systemImage: "paintpalette.fill") }
+                NavigationLink { IconSettingsPage() } label: { Label("换图标", systemImage: "app.badge") }
+                NavigationLink { WifiSyncPage() } label: { Label("局域网互传", systemImage: "wifi") }
+                NavigationLink { CrashLogPage() } label: { Label("崩溃日志", systemImage: "ladybug") }
+            }
             Section("浏览") {
                 Picker("回复默认排序", selection: $defaultSort) {
                     Text("默认").tag(0); Text("最新").tag(1); Text("最热").tag(2)
@@ -57,7 +65,8 @@ struct SettingsPage: View {
                 if !cacheMsg.isEmpty { Text(cacheMsg).font(.caption).foregroundStyle(.secondary) }
             }
             Section("关于") {
-                LabeledContent("版本", value: "1.5.0 (7)")
+                LabeledContent("版本", value: "1.18.0 (20)")
+                UpdateCheckRow()
                 NavigationLink { AboutPage() } label: { Label("关于虎仔", systemImage: "info.circle") }
             }
         }.navigationTitle("设置")
@@ -182,25 +191,15 @@ struct NewPostPage: View {
 }
 
 struct RankPage: View {
-    @EnvironmentObject var store: Store
-    @State var seg = 0; @State var items: [ThreadItem] = []; @State var loading = false
-    let segs = ["懂球帝榜", "NBA榜", "NBA数据"]
-    let urls = ["https://bbs.hupu.com/soccer", "https://bbs.hupu.com/nba", "https://www.hupu.com/nba"]
+    // 榜单真数据：足球=懂球帝积分/球员/球队榜（DqRank 口径），NBA=nba.hupu.com 数据页
+    @State var seg = 0
     var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $seg) { ForEach(segs.indices, id: \.self) { Text(segs[$0]).tag($0) } }
-                .pickerStyle(.segmented).padding().onChange(of: seg) { _, v in Task { await load(v) } }
-            List(items) { t in NavigationLink { ThreadPage(t: t) } label: { ThreadRow(t: t) } }
-                .listStyle(.plain)
-                .overlay { if loading { ProgressView() }
-                           else if items.isEmpty { ContentUnavailableView("暂无榜单数据", systemImage: "list.number",
-                               description: Text("榜单接口未实测，下拉重试")) } }
-                .refreshable { await load(seg) }
-        }.navigationTitle("榜单").task { await load(0) }
-    }
-    func load(_ v: Int) async {
-        loading = true; defer { loading = false }
-        if let h = await store.fetch(urls[v]) { items = PrefsFilter.apply(Parser.threads(h)) }
+            Picker("", selection: $seg) {
+                Text("足球榜单").tag(0); Text("NBA数据").tag(1)
+            }.pickerStyle(.segmented).padding(.horizontal).padding(.vertical, 6)
+            if seg == 0 { FootballDataPage() } else { NbaStatsPage() }
+        }.navigationTitle("榜单")
     }
 }
 
@@ -240,6 +239,7 @@ struct SyncPage: View {
     @State var exportURL: URL?; @State var importing = false; @State var msg = ""
     var body: some View {
         List {
+            CloudSyncSection()
             Section {
                 Button("导出本地数据 JSON") { export() }
                 if let u = exportURL { ShareLink(item: u) { Label("分享导出文件", systemImage: "square.and.arrow.up") } }

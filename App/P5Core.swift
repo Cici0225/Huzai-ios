@@ -4,7 +4,9 @@ import SwiftUI
 // 发帖专区全量选择（256 专区，复用 ZoneStore 缓存/全量抓取）。
 // 写端点要点（安卓实测注释）：score/save 走 /1/8.2.99（写死 8.0.99 被判版本过旧），
 // comment light/cancelLight 走 /9/8.0.99，subjectId 必须用评论 commentKey.subjectId；
-// 成功 code==1/200，401/LOGIN=未登录。评分评论发布被虎扑限官方客户端，不接（安卓同）。
+// 成功 code==1/200，401/LOGIN=未登录。评分评论发布（comment/m/publish）安卓实测被虎扑
+// 限官方客户端、非 App 请求恒回「请使用客户端互动」故安卓已停用入口；本版按清单接通
+// 输入与请求，服务端拒绝时如实把错误文案透传给用户，绝不假报成功。
 
 enum GamesWrite {
     static func post(prefix: Int, version: String, path: String,
@@ -55,10 +57,42 @@ enum GamesWrite {
         }
         return o
     }
-    static func scoreSave(bizType: String, bizNo: String, score: Int, cookie: String) async -> String? {
-        err(await healing(prefix: 1, base: "8.2.99", path: "/bpl/score/save",
-                          body: ["outBizKey": ["outBizType": bizType, "outBizNo": bizNo],
-                                 "score": score, "source": ""], cookie: cookie))
+    /// 评分评论发布/回复（对照安卓 buildScorePublishBody/publishScoreComment）：
+    /// 一级评论 parentCommentId/subjectId 传空；回复传被回复评论 id 与其自带 subjectId。
+    /// images 必须是 URL 字符串数组（传对象服务端 JSON parse error，安卓实测）。
+    static func publishScoreComment(bizType: String, bizNo: String, content: String,
+                                    parentCommentId: String = "", subjectId: String = "",
+                                    images: [String] = [], cookie: String) async -> String? {
+        var body: [String: Any] = ["content": content,
+                                   "outBizKey": ["outBizType": bizType, "outBizNo": bizNo],
+                                   "subjectId": subjectId, "source": "m"]
+        if !parentCommentId.isEmpty { body["parentCommentId"] = parentCommentId }
+        if !images.isEmpty { body["images"] = images }
+        return err(await healing(prefix: 1, base: "8.2.99", path: "/bpl/comment/m/publish",
+                                 body: body, cookie: cookie))
+    }
+    /// 打分（可带评论）结果：分数与评论分开报，避免评论被拒时误报打分失败。
+    struct ScoreSaveOutcome { var scoreError: String?; var commentError: String? }
+    /// 对照安卓一体流：先 score/save 落分，成功后评论以一级评论发出（parent/subject 空）。
+    static func scoreSaveWithComment(bizType: String, bizNo: String, score: Int,
+                                     comment: String = "", cookie: String) async -> ScoreSaveOutcome {
+        let e = err(await healing(prefix: 1, base: "8.2.99", path: "/bpl/score/save",
+                                  body: ["outBizKey": ["outBizType": bizType, "outBizNo": bizNo],
+                                         "score": score, "source": ""], cookie: cookie))
+        guard e == nil else { return .init(scoreError: e, commentError: nil) }
+        let text = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return .init(scoreError: nil, commentError: nil) }
+        let ce = await publishScoreComment(bizType: bizType, bizNo: bizNo, content: text,
+                                           cookie: cookie)
+        return .init(scoreError: nil, commentError: ce)
+    }
+    static func scoreSave(bizType: String, bizNo: String, score: Int,
+                          comment: String = "", cookie: String) async -> String? {
+        let o = await scoreSaveWithComment(bizType: bizType, bizNo: bizNo, score: score,
+                                           comment: comment, cookie: cookie)
+        if let e = o.scoreError { return e }
+        if let e = o.commentError { return "已打 \(score) 分，但评论发布失败：\(e)" }
+        return nil
     }
     static func scoreDelete(bizType: String, bizNo: String, cookie: String) async -> String? {
         err(await healing(prefix: 1, base: "8.0.99", path: "/bpl/user/record/comment/delete",
@@ -88,9 +122,13 @@ enum MyScoreStore {
 
 struct ScoreVoteView: View {
     let bizType: String; let bizNo: String
+    /// 打分（及带评论）提交成功后回调，供宿主刷新评论流；旧调用点不传不受影响。
+    var onSubmitted: (() -> Void)? = nil
     @EnvironmentObject var store: Store
-    @State var my = 0; @State var busy = false; @State var msg = ""
+    @State var my = 0; @State var picked = 0; @State var busy = false; @State var msg = ""
+    @State var comment = ""
     var key: String { bizType + "/" + bizNo }
+    var trimmedComment: String { comment.trimmingCharacters(in: .whitespacesAndNewlines) }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -103,32 +141,60 @@ struct ScoreVoteView: View {
             }
             HStack(spacing: 6) {
                 ForEach(1...10, id: \.self) { s in
-                    Button { Task { await vote(s) } } label: {
+                    Button { picked = s } label: {
                         Text("\(s)").font(.subheadline.bold())
                             .frame(maxWidth: .infinity, minHeight: 36)
-                            .background(s == my ? Color.red : Color.gray.opacity(0.15),
+                            .background(s == picked ? Color.red
+                                        : (s == my ? Color.red.opacity(0.35)
+                                                   : Color.gray.opacity(0.15)),
                                         in: RoundedRectangle(cornerRadius: 8))
-                            .foregroundStyle(s == my ? .white : .primary)
+                            .foregroundStyle(s == picked ? .white : .primary)
                     }.buttonStyle(.plain).disabled(busy)
                 }
             }
-            if !store.loggedIn {
-                Text("登录后可打分").font(.caption).foregroundStyle(.secondary)
-            } else if !msg.isEmpty {
-                Text(msg).font(.caption).foregroundStyle(.secondary)
+            // 打分带评论（对照安卓 ScorePanelOverlay：选分 + 选填评论 ≤500 字 + 确认一体提交）
+            TextField("说点什么…（选填，随评分一起发布）", text: $comment, axis: .vertical)
+                .lineLimit(1...3)
+                .onChange(of: comment) { _, v in
+                    if v.count > 500 { comment = String(v.prefix(500)) }
+                }
+                .padding(10)
+                .background(Color.gray.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                .disabled(busy || !store.loggedIn)
+            HStack {
+                if !store.loggedIn {
+                    Text("登录后可打分").font(.caption).foregroundStyle(.secondary)
+                } else if !msg.isEmpty {
+                    Text(msg).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(busy ? "提交中…"
+                       : (trimmedComment.isEmpty ? "确认打分" : "打分并发布评论")) {
+                    Task { await vote() }
+                }
+                .buttonStyle(.borderedProminent).disabled(busy || picked == 0)
             }
-        }.task { my = MyScoreStore.get(key) }
+        }.task { my = MyScoreStore.get(key); picked = my }
     }
-    func vote(_ s: Int) async {
+    func vote() async {
         guard store.loggedIn else { msg = "请先在「我的」页登录"; return }
+        guard picked > 0 else { msg = "先选一个分数"; return }
         busy = true; defer { busy = false }
-        if let e = await GamesWrite.scoreSave(bizType: bizType, bizNo: bizNo, score: s,
-                                              cookie: store.cookie) {
-            msg = e
+        let o = await GamesWrite.scoreSaveWithComment(
+            bizType: bizType, bizNo: bizNo, score: picked,
+            comment: trimmedComment, cookie: store.cookie)
+        if let e = o.scoreError { msg = e; return }
+        my = picked; MyScoreStore.set(key, picked)
+        if let e = o.commentError {
+            // 分已落、评论被服务端拒（如限官方客户端）：如实分开说，保留输入不清空
+            msg = "已打 \(picked) 分，但评论发布失败：\(e)"
+            ToastCenter.shared.show(msg)
         } else {
-            my = s; MyScoreStore.set(key, s); msg = "已打 \(s) 分"
-            ToastCenter.shared.show("已打 \(s) 分")
+            msg = trimmedComment.isEmpty ? "已打 \(picked) 分" : "已打 \(picked) 分，评论已发布"
+            ToastCenter.shared.show(msg)
+            comment = ""
         }
+        onSubmitted?()
     }
     func cancel() async {
         guard store.loggedIn else { msg = "请先在「我的」页登录"; return }
@@ -137,7 +203,7 @@ struct ScoreVoteView: View {
                                                 cookie: store.cookie) {
             msg = e
         } else {
-            my = 0; MyScoreStore.set(key, 0); msg = "已取消评分"
+            my = 0; picked = 0; MyScoreStore.set(key, 0); msg = "已取消评分"
         }
     }
 }
