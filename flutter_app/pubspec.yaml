@@ -1,0 +1,21 @@
+name: hupuhub
+description: HupuHub - 简约、精致、无广告的虎扑第三方客户端（Windows / Android）
+publish_to: 'none'
+version: 1.0.87+88
+environment:
+  sdk: '>=3.10.0 <4.0.0'
+  flutter: '>=3.47.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  prism_ui:
+    git:
+      url: https://github.com/chen08209/prism_ui
+      ref: 2c768406144cf0bb04658139f574d0734b82a856
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icon.png

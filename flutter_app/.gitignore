@@ -1,0 +1,15 @@
+.dart_tool/
+build/
+.packages
+pubspec.lock
+android/.gradle/
+android/local.properties
+android/app/build/
+windows/
+macos/
+linux/
+web/
+*.iml
+.idea/
+
+android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
